@@ -828,18 +828,6 @@ class TestPRGateDocsBuild:
         )
         assert match, f"Could not locate {job_name} job in pr-gate.yml"
         return match.group("block")
-        match = re.search(
-            rf"(?ms)^  {re.escape(job_name)}:\n(?P<block>.*?)(?=^  [\w-]+:\n|\Z)",
-            content,
-        )
-        assert match, f"Could not locate {job_name} job in pr-gate.yml"
-        return match.group("block")
-        match = re.search(
-            rf"(?ms)^  {re.escape(job_name)}:\n(?P<block>.*?)(?=^  [\w-]+:\n|\Z)",
-            content,
-        )
-        assert match, f"Could not locate {job_name} job in pr-gate.yml"
-        return match.group("block")
 
     def test_docs_build_job_exists(self):
         content = self.PR_GATE_YML.read_text()
