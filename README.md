@@ -21,6 +21,10 @@ and why?" — not step-by-step tutorials or portal walkthroughs.
 More topics (other cloud providers, DevOps tooling, architecture patterns) will be added over time.
 Each new topic lives under its own subdirectory inside `docs/`.
 
+## Supported Python Versions: 3.11, 3.12, 3.13, and 3.14
+
+This project supports Python 3.11, 3.12, 3.13, and 3.14. The CI pipeline tests against all four versions.
+
 ## Repository Structure
 
 ```
