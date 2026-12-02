@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "description": "Technology cheat sheets and notes \u2014 Azure, AWS, Google Cloud, and Java",
   "private": true,
+  "engines": {
+    "node": ">=20"
+  },
   "devDependencies": {
     "@mermaid-js/mermaid-cli": "^12.2.0",
     "puppeteer": "25.18.1"
