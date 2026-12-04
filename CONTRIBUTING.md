@@ -29,6 +29,7 @@ clean, reviewable contributions to this repository.
   - [12. Documentation dependency management](#12-documentation-dependency-management)
   - [13. Dependabot update strategy](#13-dependabot-update-strategy)
   - [14. Production releases](#14-production-releases)
+  - [15. Lychee version and digest updates](#15-lychee-version-and-digest-updates)
 
 ---
 
@@ -597,6 +598,55 @@ version date with `datetime.now(timezone.utc)`, and the release workflow derives
 its base year/month/day from `date -u` (`BASE_YEAR`, `BASE_MONTH`,
 `BASE_DAY`). The two must agree near a UTC/local date boundary, and CalVer
 dates must never be computed from the local clock.
+
+## 15. Lychee version and digest updates
+
+`make link-check` bootstraps Lychee by downloading
+`lychee-x86_64-unknown-linux-gnu.tar.gz` from the release tagged
+`LYCHEE_VERSION` and installing the binary. The Makefile pins the
+SHA-256 digest of that asset in `LYCHEE_SHA256` beside
+`LYCHEE_VERSION`.
+
+`LYCHEE_VERSION` and `LYCHEE_SHA256` are a pair and must be bumped
+together. The digest identifies the exact bytes of the Linux x86_64
+release asset and covers only `lychee-x86_64-unknown-linux-gnu.tar.gz`;
+it does not cover any other platform archive. Bumping one value without
+the other is a fail-closed error: the target refuses to extract or
+install the archive.
+
+### Update the version and digest
+
+1. Choose the new release tag, for example `lychee-v0.25.0`, and keep
+   the asset name `lychee-x86_64-unknown-linux-gnu.tar.gz`.
+2. Download that exact asset and compute its SHA-256:
+
+   ```bash
+   VERSION=lychee-v0.25.0
+   curl -fsSL -o lychee.tar.gz \
+     "https://github.com/lycheeverse/lychee/releases/download/${VERSION}/lychee-x86_64-unknown-linux-gnu.tar.gz"
+   sha256sum lychee.tar.gz
+   ```
+
+   The release also publishes a
+   `lychee-x86_64-unknown-linux-gnu.tar.gz.sha256` sidecar; comparing
+   against it is an equivalent source for the digest.
+3. Replace both values in the Makefile configuration block, beside the
+   existing `LYCHEE_VERSION` assignment. The digest must be a 64
+   character lowercase hexadecimal string:
+
+   ```make
+   LYCHEE_VERSION        ?= lychee-v0.25.0
+   LYCHEE_SHA256         := <64 lowercase hex characters>
+   ```
+
+4. Run `make ci`, and `make ci-full` where network access allows, to
+   confirm the new version downloads, verifies, installs, and passes the
+   link check.
+
+A digest mismatch fails the `$(LYCHEE_BIN)` target before extraction
+and before installation, so no unverified binary is installed or
+executed. The temporary download directory is removed on both success
+and failure.
 
 ## GitHub Actions Pinning Policy
 
