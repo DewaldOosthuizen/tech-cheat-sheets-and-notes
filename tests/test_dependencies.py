@@ -6,6 +6,10 @@ Verifies that:
   - .github/workflows/release.yml python-lint job installs via editable install
   - .github/workflows/release.yml python-test job installs via editable install
   - CONTRIBUTING.md Section 5 directs contributors to pip install -e '.[dev]'
+
+Tests for issue #388: Verify the Lychee release archive before installing it.
+Also covers the pinned Lychee SHA-256 digest and the documented update
+procedure in CONTRIBUTING.md Section 15.
 """
 
 import hashlib
@@ -849,11 +853,7 @@ def _lychee_bin_recipe() -> str:
     """
     lines = MAKEFILE.read_text(encoding="utf-8").splitlines()
     try:
-        start = next(
-            index
-            for index, line in enumerate(lines)
-            if line.strip() == "$(LYCHEE_BIN):"
-        )
+        start = next(index for index, line in enumerate(lines) if line.strip() == "$(LYCHEE_BIN):")
     except StopIteration as exc:
         raise AssertionError("Makefile is missing the $(LYCHEE_BIN) target") from exc
 
@@ -925,7 +925,13 @@ def _run_lychee_target(
         "LYCHEE_SHA256": sha256_value,
     }
     return subprocess.run(
-        ["make", str(lychee_bin)],
+        [
+            "make",
+            f"LYCHEE_DIR={lychee_dir}",
+            f"LYCHEE_BIN={lychee_bin}",
+            f"LYCHEE_SHA256={sha256_value}",
+            str(lychee_bin),
+        ],
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
@@ -995,14 +1001,11 @@ class TestLycheeArchiveVerification:
         result = _run_lychee_target(tmp_path, archive, digest)
 
         assert result.returncode == 0, (
-            "target should succeed for a valid archive:\n"
-            f"{result.stdout}{result.stderr}"
+            f"target should succeed for a valid archive:\n{result.stdout}{result.stderr}"
         )
         assert lychee_bin.is_file(), "the verified binary must be installed"
         assert os.access(lychee_bin, os.X_OK), "the installed binary must be executable"
-        executed = subprocess.run(
-            [str(lychee_bin)], capture_output=True, text=True, check=False
-        )
+        executed = subprocess.run([str(lychee_bin)], capture_output=True, text=True, check=False)
         assert executed.returncode == 0
         assert executed.stdout.strip() == "fixture-lychee"
 
@@ -1014,8 +1017,7 @@ class TestContributingLycheeUpdate:
         content = CONTRIBUTING.read_text(encoding="utf-8")
         assert "## 15. Lychee version and digest updates" in content
         assert (
-            "- [15. Lychee version and digest updates]"
-            "(#15-lychee-version-and-digest-updates)"
+            "- [15. Lychee version and digest updates](#15-lychee-version-and-digest-updates)"
         ) in content
 
     def test_section_treats_version_and_digest_as_a_pair(self):
