@@ -8,11 +8,13 @@ Verifies that:
   - CONTRIBUTING.md Section 5 directs contributors to pip install -e '.[dev]'
 """
 
+import hashlib
 import json
 import os
 import re
 import subprocess
 import tempfile
+from pathlib import Path
 
 import pytest
 import yaml
@@ -833,3 +835,204 @@ class TestPRGateWorkflowPermissions:
             assert all(access != "write" for access in job.get("permissions", {}).values()), (
                 f"{job_name} must not grant write permissions"
             )
+
+
+LYCHEE_SHA256_PATTERN = re.compile(r"(?m)^LYCHEE_SHA256\s*:=\s*([0-9a-f]{64})\s*$")
+
+
+def _lychee_bin_recipe() -> str:
+    """Return the shell recipe body of the ``$(LYCHEE_BIN)`` Makefile target.
+
+    Returns:
+        The tab-indented recipe lines joined with newlines, excluding the
+        target declaration and any following non-recipe lines.
+    """
+    lines = MAKEFILE.read_text(encoding="utf-8").splitlines()
+    try:
+        start = next(
+            index
+            for index, line in enumerate(lines)
+            if line.strip() == "$(LYCHEE_BIN):"
+        )
+    except StopIteration as exc:
+        raise AssertionError("Makefile is missing the $(LYCHEE_BIN) target") from exc
+
+    recipe_lines = []
+    for line in lines[start + 1 :]:
+        if line.startswith("\t"):
+            recipe_lines.append(line)
+        elif not line.strip():
+            continue
+        else:
+            break
+    return "\n".join(recipe_lines)
+
+
+def _contributing_section(section_number: str) -> str:
+    """Return the body of a numbered ``##`` section in CONTRIBUTING.md."""
+    content = CONTRIBUTING.read_text(encoding="utf-8")
+    for part in re.split(r"(?m)^## ", content):
+        if part.startswith(f"{section_number}. "):
+            return part
+    raise AssertionError(f"CONTRIBUTING.md is missing section {section_number}")
+
+
+def _build_fixture_archive(directory: Path) -> Path:
+    """Build a valid tar.gz containing a fake executable named ``lychee``."""
+    staging = directory / "staging"
+    staging.mkdir()
+    binary = staging / "lychee"
+    binary.write_text("#!/bin/sh\necho fixture-lychee\n", encoding="utf-8")
+    binary.chmod(0o755)
+    archive = directory / "lychee-fixture.tar.gz"
+    subprocess.run(
+        ["tar", "-czf", str(archive), "-C", str(staging), "lychee"],
+        check=True,
+        capture_output=True,
+    )
+    return archive
+
+
+def _run_lychee_target(
+    directory: Path, archive: Path, sha256_value: str
+) -> subprocess.CompletedProcess[str]:
+    """Run the real ``$(LYCHEE_BIN)`` target with a stubbed curl downloader."""
+    bin_dir = directory / "stub-bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "curl"
+    stub.write_text(
+        "#!/bin/sh\n"
+        'out=""\n'
+        'prev=""\n'
+        'for arg in "$@"; do\n'
+        '  if [ "$prev" = "-o" ]; then out="$arg"; fi\n'
+        '  prev="$arg"\n'
+        "done\n"
+        'cp "$STUB_FIXTURE" "$out"\n',
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+
+    lychee_dir = directory / "lychee"
+    lychee_dir.mkdir()
+    lychee_bin = lychee_dir / "lychee"
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "STUB_FIXTURE": str(archive),
+        "LYCHEE_DIR": str(lychee_dir),
+        "LYCHEE_BIN": str(lychee_bin),
+        "LYCHEE_SHA256": sha256_value,
+    }
+    return subprocess.run(
+        ["make", str(lychee_bin)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+class TestLycheeArchiveVerification:
+    """The lychee bootstrap must verify the archive against a pinned digest."""
+
+    def test_makefile_pins_a_real_sha256_digest(self):
+        content = MAKEFILE.read_text(encoding="utf-8")
+        match = LYCHEE_SHA256_PATTERN.search(content)
+        assert match, "Makefile must define LYCHEE_SHA256 := <64 lowercase hex>"
+        digest = match.group(1)
+        assert len(digest) == 64
+        assert digest != "0" * 64, "LYCHEE_SHA256 must not be an all-zero placeholder"
+
+    def test_lychee_bin_recipe_references_the_pinned_digest(self):
+        recipe = _lychee_bin_recipe()
+        assert "$(LYCHEE_SHA256)" in recipe, (
+            "the $(LYCHEE_BIN) recipe must reference $(LYCHEE_SHA256)"
+        )
+
+    def test_digest_is_written_to_a_manifest_before_the_check(self):
+        recipe = _lychee_bin_recipe()
+        digest_index = recipe.index("$(LYCHEE_SHA256)")
+        check_index = recipe.index("sha256sum --check")
+        assert digest_index < check_index, (
+            "the pinned digest must be written to the checksum manifest before the check"
+        )
+
+    def test_checksum_check_precedes_extraction_and_install(self):
+        recipe = _lychee_bin_recipe()
+        assert "sha256sum --check" in recipe, (
+            "the $(LYCHEE_BIN) recipe must verify the archive with sha256sum --check"
+        )
+        check_index = recipe.index("sha256sum --check")
+        extract_index = recipe.index("tar -xzf")
+        install_index = recipe.index("install -m 0755")
+        assert check_index < extract_index, (
+            "the checksum check must run before tar -xzf extracts the archive"
+        )
+        assert check_index < install_index, (
+            "the checksum check must run before install -m 0755 installs the binary"
+        )
+
+    def test_checksum_mismatch_fails_before_install(self, tmp_path: Path) -> None:
+        archive = _build_fixture_archive(tmp_path)
+        wrong_digest = "0" * 63 + "1"
+        result = _run_lychee_target(tmp_path, archive, wrong_digest)
+        output = result.stdout + result.stderr
+        lychee_bin = tmp_path / "lychee" / "lychee"
+
+        assert result.returncode != 0, f"target must fail on a checksum mismatch:\n{output}"
+        assert "FAILED" in output, f"expected a sha256sum mismatch in the output:\n{output}"
+        assert not lychee_bin.exists(), "the binary must not be installed on a mismatch"
+        assert list((tmp_path / "lychee").iterdir()) == [], (
+            "nothing should be installed into LYCHEE_DIR on a mismatch"
+        )
+
+    def test_matching_digest_installs_the_binary(self, tmp_path: Path) -> None:
+        archive = _build_fixture_archive(tmp_path)
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        lychee_bin = tmp_path / "lychee" / "lychee"
+        result = _run_lychee_target(tmp_path, archive, digest)
+
+        assert result.returncode == 0, (
+            "target should succeed for a valid archive:\n"
+            f"{result.stdout}{result.stderr}"
+        )
+        assert lychee_bin.is_file(), "the verified binary must be installed"
+        assert os.access(lychee_bin, os.X_OK), "the installed binary must be executable"
+        executed = subprocess.run(
+            [str(lychee_bin)], capture_output=True, text=True, check=False
+        )
+        assert executed.returncode == 0
+        assert executed.stdout.strip() == "fixture-lychee"
+
+
+class TestContributingLycheeUpdate:
+    """CONTRIBUTING.md documents the Lychee version and digest update procedure."""
+
+    def test_section_fifteen_exists_with_toc_entry(self):
+        content = CONTRIBUTING.read_text(encoding="utf-8")
+        assert "## 15. Lychee version and digest updates" in content
+        assert (
+            "- [15. Lychee version and digest updates]"
+            "(#15-lychee-version-and-digest-updates)"
+        ) in content
+
+    def test_section_treats_version_and_digest_as_a_pair(self):
+        lowered = _contributing_section("15").lower()
+        assert "lychee_version" in lowered
+        assert "lychee_sha256" in lowered
+        assert "together" in lowered
+
+    def test_section_documents_commands_and_verification_requirements(self):
+        section = _contributing_section("15")
+        assert "curl" in section
+        assert "sha256sum" in section
+        assert "lychee-x86_64-unknown-linux-gnu.tar.gz" in section
+        assert "make ci" in section
+        assert "make ci-full" in section
+
+    def test_section_states_mismatch_fails_before_extraction(self):
+        lowered = _contributing_section("15").lower()
+        assert "before extraction" in lowered
+        assert "install" in lowered
