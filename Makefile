@@ -34,6 +34,7 @@ UV       := $(VENV_BIN)/uv
 
 PUPPETEER_CONFIG_FILE ?= /tmp/puppeteer-config.json
 LYCHEE_VERSION        ?= lychee-v0.24.2
+LYCHEE_SHA256         := 1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a
 LYCHEE_DIR            := .tools/lychee/$(LYCHEE_VERSION)
 LYCHEE_BIN            := $(LYCHEE_DIR)/lychee
 
@@ -186,18 +187,19 @@ $(LYCHEE_BIN):
 	@set -e; \
 	mkdir -p "$(LYCHEE_DIR)"; \
 	tmp_dir=$$(mktemp -d); \
+	trap 'rm -rf "$$tmp_dir"' EXIT; \
 	asset="lychee-x86_64-unknown-linux-gnu.tar.gz"; \
 	url="https://github.com/lycheeverse/lychee/releases/download/$(LYCHEE_VERSION)/$$asset"; \
 	curl -fsSL "$$url" -o "$$tmp_dir/$$asset"; \
+	printf '%s  %s\n' '$(LYCHEE_SHA256)' "$$asset" > "$$tmp_dir/$$asset.sha256"; \
+	(cd "$$tmp_dir" && sha256sum --check "$$asset.sha256"); \
 	tar -xzf "$$tmp_dir/$$asset" -C "$$tmp_dir"; \
 	binary_path=$$(find "$$tmp_dir" -type f -name lychee | head -n 1); \
 	if [ -z "$$binary_path" ]; then \
 		echo "Could not locate lychee binary in downloaded archive"; \
-		rm -rf "$$tmp_dir"; \
 		exit 1; \
 	fi; \
-	install -m 0755 "$$binary_path" "$(LYCHEE_BIN)"; \
-	rm -rf "$$tmp_dir"
+	install -m 0755 "$$binary_path" "$(LYCHEE_BIN)"
 
 ensure-lychee: $(LYCHEE_BIN) ## Install lychee if its local binary is absent
 
