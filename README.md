@@ -58,10 +58,13 @@ mkdocs.yml                      — MkDocs Material site configuration
 
 ## Local Setup
 
-Requirements: Python 3.11+, Node/npm on PATH.
+Requirements: Python 3.11+, Node.js >= 20 (Node 20 LTS), and npm on PATH.
 
 Supported Python versions: 3.11, 3.12, 3.13, and 3.14; required PR and release
 validation run the test suite on all four versions.
+
+Supported Node.js version: 20 (LTS); required PR validation runs the test suite
+on Node 20.
 
 ```bash
 # One-time per clone: creates .venv, installs Python + Node deps
