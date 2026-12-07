@@ -152,6 +152,7 @@ def _declared_supported_versions(text: str) -> tuple[str, ...]:
     statement, so the value is parsed from the policy text itself rather than
     copied from a literal that could drift away from the documentation.
     """
+
     match = re.search(r"(?im)^[^\n]*supported python versions?[^\n]*$", text)
     assert match, "documentation must declare the supported Python versions"
     return tuple(dict.fromkeys(re.findall(r"\b3\.\d+\b", match.group())))
@@ -1038,3 +1039,49 @@ class TestContributingLycheeUpdate:
         lowered = _contributing_section("15").lower()
         assert "before extraction" in lowered
         assert "install" in lowered
+
+
+# ── New: Issue #385 — PR Gate strict MkDocs build check ───────────────────────────────────────
+class TestPRGateDocsBuild:
+    PR_GATE_YML = REPO_ROOT / ".github" / "workflows" / "pr-gate.yml"
+
+    def _job_block(self, content: str, job_name: str) -> str:
+        match = re.search(
+            rf"(?ms)^  {re.escape(job_name)}:\n(?P<block>.*?)(?=^  [\w-]+:\n|\Z)",
+            content,
+        )
+        assert match, f"Could not locate {job_name} job in pr-gate.yml"
+        return match.group("block")
+
+    def test_docs_build_job_exists(self):
+        content = self.PR_GATE_YML.read_text()
+        assert re.search(r"(?m)^  docs-build:$", content), (
+            "pr-gate.yml must declare a docs-build job"
+        )
+
+    def test_docs_build_runs_strict_mkdocs_build(self):
+        content = self.PR_GATE_YML.read_text()
+        job_block = self._job_block(content, "docs-build")
+        assert "mkdocs build --strict" in job_block, (
+            "docs-build job must run `mkdocs build --strict`"
+        )
+
+    def test_pr_gate_summary_requires_docs_build_success(self):
+        content = self.PR_GATE_YML.read_text()
+        summary_block = self._job_block(content, "pr-gate-summary")
+        needs_match = re.search(r"(?m)^    needs: \[(.*?)\]$", summary_block)
+        assert needs_match, "pr-gate-summary must declare its required jobs"
+        assert "docs-build" in needs_match.group(1), (
+            "pr-gate-summary must include docs-build in its required-success checks"
+        )
+
+    def test_pr_gate_summary_fails_when_docs_build_fails(self):
+        content = self.PR_GATE_YML.read_text()
+        summary_block = self._job_block(content, "pr-gate-summary")
+        assert "needs.docs-build.result" in summary_block, (
+            "pr-gate-summary must check the docs-build result"
+        )
+        assert re.search(
+            r'needs\.docs-build\.result\s*}}\s*"\s*!=\s*"\s*success',
+            summary_block,
+        ), "pr-gate-summary must fail unless docs-build succeeds"

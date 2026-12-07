@@ -297,7 +297,12 @@ Closes #42
 5. Request a review. Do not merge your own PR without a review.
 6. Address review feedback with follow-up commits — do not force-push a reviewed branch unless asked.
 
-7. PR Gate workflow permissions are read-only. The PR Gate workflow
+7. The PR Gate now runs a strict MkDocs build check on every pull request
+   (`mkdocs build --strict`). The docs-build job installs `requirements-docs.txt`
+   and the PR summary fails if the docs-build job fails or is skipped. The same
+   strict build also runs in `make ci`.
+
+8. PR Gate workflow permissions are read-only. The PR Gate workflow
    (`.github/workflows/pr-gate.yml`) declares `permissions: contents: read`
    at workflow level, so checkout and validation jobs operate with the
    minimum repository access required. No job in the PR Gate writes to the

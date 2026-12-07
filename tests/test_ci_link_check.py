@@ -27,17 +27,19 @@ def test_pr_gate_summary_requires_and_checks_link_check() -> None:
     assert summary, "PR Gate must define the summary job"
     expected_needs = (
         "needs: [markdownlint, python-lint, mermaid-check, python-test, "
-        "npm-audit, check-docs-deps, link-check]"
+        "npm-audit, check-docs-deps, link-check, docs-build]"
     )
     assert expected_needs in summary.group(1)
     assert 'needs.link-check.result }}" != "success"' in summary.group(1)
+    assert 'needs.docs-build.result }}" != "success"' in summary.group(1)
 
 
-def test_pr_gate_job_order_documents_link_check() -> None:
+def test_pr_gate_job_order_documents_docs_build_and_link_check() -> None:
     content = PR_GATE.read_text(encoding="utf-8")
 
     assert "# 7. link-check (independent; runs in parallel with the other checks)" in content
-    assert "# 8. pr-gate-summary (needs: all above; if: always() to report status)" in content
+    assert "# 8. docs-build (independent; runs in parallel with the other checks)" in content
+    assert "# 9. pr-gate-summary (needs: all above; if: always() to report status)" in content
 
 
 def test_ci_full_includes_ci_and_link_check() -> None:
