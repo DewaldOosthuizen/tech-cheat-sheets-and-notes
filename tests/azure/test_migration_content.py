@@ -217,14 +217,20 @@ def _section_body(text: str, heading: str) -> str:
 def _mermaid_blocks(text: str) -> list[str]:
     """Return the bodies of every fenced code block labelled mermaid.
 
-    An unterminated block is returned as-is so the caller can report the
-    missing closing fence rather than dropping the diagram.
+    A mermaid block is only a block when a closing fence is present.  The
+    repository's mermaid extractor uses a regex that requires a closing fence,
+    so an unterminated block is dropped silently: the diagram and every line
+    after it would disappear from the rendered page while unrelated content
+    assertions still passed.
 
     Args:
         text: The text to scan.
 
     Returns:
         The body of each '```mermaid' block, in document order.
+
+    Raises:
+        AssertionError: If a '```mermaid' block is never closed.
     """
     blocks: list[str] = []
     current: list[str] | None = None
@@ -240,7 +246,10 @@ def _mermaid_blocks(text: str) -> list[str]:
         else:
             current.append(line)
     if current is not None:
-        blocks.append("\n".join(current))
+        raise AssertionError(
+            "Unterminated mermaid code block: a '```mermaid' opening fence has "
+            "no matching closing fence"
+        )
     return blocks
 
 
@@ -461,3 +470,26 @@ class TestMigrationDecisionFlow:
         # The decision flow must use flowchart TD, not graph TD.
         block = _decision_flow_block(migration_text)
         assert "graph TD" not in block
+
+
+class TestMigrationMermaidFences:
+    """A mermaid diagram only exists when its opening fence is closed.
+
+    The repository's mermaid extractor silently drops unterminated blocks, so
+    a missing closing fence would remove the diagram from the rendered page
+    while every other content assertion still passed.
+    """
+
+    def test_mermaid_blocks_are_terminated(self, migration_text):
+        open_at: int | None = None
+        for number, line in enumerate(migration_text.splitlines(), start=1):
+            stripped = line.strip()
+            if open_at is None:
+                if stripped.startswith("```mermaid"):
+                    open_at = number
+            elif stripped.startswith("```"):
+                open_at = None
+        assert open_at is None, (
+            f"Migration page has an unterminated mermaid block opened at line "
+            f"{open_at}: missing closing fence"
+        )
