@@ -20,6 +20,21 @@ from conftest import REPO_ROOT, assert_text_contains, assert_text_not_contains
 
 MIGRATION_MD = REPO_ROOT / "docs" / "azure" / "files" / "migration" / "migration.md"
 
+
+@pytest.fixture(scope="module")
+def migration_text():
+    """Return the full text of the Azure Migration page."""
+    return MIGRATION_MD.read_text(encoding="utf-8")
+
+
+def _decision_flow_block(text: str) -> str:
+    """Return the mermaid code block under the Migration Decision Flow heading."""
+    heading = "## Migration Decision Flow"
+    start = text.index("```mermaid", text.index(heading)) + len("```mermaid")
+    end = text.index("```", start)
+    return text[start:end]
+
+
 # ── docs/azure/files/migration/migration.md — file and header contract ──────────────
 
 
@@ -31,12 +46,8 @@ class TestMigrationFileExists:
 
 
 class TestMigrationHeader:
-    """The migration page must begin with # Migration followed by every required
-    second-level section."""
-
-    @pytest.fixture(scope="module")
-    def migration_text(self):
-        return MIGRATION_MD.read_text(encoding="utf-8")
+    """The migration page must contain the # Migration top-level heading followed
+    by every required second-level section."""
 
     def test_top_level_heading_present(self, migration_text):
         assert "# Migration" in migration_text
@@ -57,10 +68,6 @@ class TestMigrationContentQuality:
     """The migration page must be free of placeholder and todo markers left by
     editors or generators."""
 
-    @pytest.fixture(scope="module")
-    def migration_text(self):
-        return MIGRATION_MD.read_text(encoding="utf-8")
-
     def test_no_todo_markers(self, migration_text):
         assert_text_not_contains(migration_text, "TODO")
 
@@ -70,10 +77,6 @@ class TestMigrationContentQuality:
 
 class TestMigrationServices:
     """Every Azure service covered by the migration domain page must appear."""
-
-    @pytest.fixture(scope="module")
-    def migration_text(self):
-        return MIGRATION_MD.read_text(encoding="utf-8")
 
     def test_azure_migrate_present(self, migration_text):
         assert "**Azure Migrate**" in migration_text
@@ -102,10 +105,6 @@ class TestMigrationServices:
 
 class TestMigrationTables:
     """The migration page must include every required comparison and step table."""
-
-    @pytest.fixture(scope="module")
-    def migration_text(self):
-        return MIGRATION_MD.read_text(encoding="utf-8")
 
     def test_service_comparison_table_header(self, migration_text):
         assert (
@@ -148,10 +147,6 @@ class TestMigrationTables:
 class TestMigrationExamTips:
     """At least six exam tip callouts must be present in the migration page."""
 
-    @pytest.fixture(scope="module")
-    def migration_text(self):
-        return MIGRATION_MD.read_text(encoding="utf-8")
-
     def test_at_least_six_exam_tip_callouts(self, migration_text):
         assert migration_text.count("> **Exam tip:**") >= 6, (
             "Expected at least six '> **Exam tip:**' callouts in the migration page"
@@ -173,16 +168,12 @@ class TestMigrationExamTips:
 class TestMigrationDecisionFlow:
     """The embedded Migration Decision Flow mermaid diagram must use flowchart TD."""
 
-    @pytest.fixture(scope="module")
-    def migration_text(self):
-        return MIGRATION_MD.read_text(encoding="utf-8")
-
     def test_mermaid_block_present(self, migration_text):
         assert "```mermaid" in migration_text
 
     def test_decision_flow_uses_flowchart_td(self, migration_text):
-        assert "flowchart TD" in migration_text
+        assert "flowchart TD" in _decision_flow_block(migration_text)
 
     def test_no_graph_td_in_decision_flow(self, migration_text):
         # The decision flow must use flowchart TD, not graph TD.
-        assert "graph TD" not in migration_text
+        assert "graph TD" not in _decision_flow_block(migration_text)
