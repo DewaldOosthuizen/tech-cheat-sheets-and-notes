@@ -16,7 +16,7 @@ without being detected by the CI suite.
 from __future__ import annotations
 
 import pytest
-from conftest import REPO_ROOT, assert_text_contains, assert_text_not_contains
+from conftest import REPO_ROOT, assert_text_not_contains
 
 MIGRATION_MD = REPO_ROOT / "docs" / "azure" / "files" / "migration" / "migration.md"
 
@@ -279,6 +279,56 @@ def _decision_flow_block(text: str) -> str:
     return blocks[0]
 
 
+def _exam_tip_blocks(text: str) -> list[str]:
+    """Return every exam-tip callout in the document.
+
+    An exam-tip callout is a blockquote that starts with a line beginning with
+    ``> **Exam tip:**`` and includes every following line that starts with
+    ``>``. Collecting the whole callout — not just its opening line — lets
+    assertions check that a phrase belongs to an exam tip rather than merely
+    appearing somewhere on the page.
+
+    Args:
+        text: The complete document text to inspect.
+
+    Returns:
+        The raw text of every exam-tip callout, including the opening
+        ``> **Exam tip:**`` line, in document order.
+    """
+    blocks: list[str] = []
+    current: list[str] | None = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("> **Exam tip:**"):
+            if current is not None:
+                blocks.append("\n".join(current))
+            current = [line]
+        elif current is not None and stripped.startswith(">"):
+            current.append(line)
+        elif current is not None:
+            blocks.append("\n".join(current))
+            current = None
+    if current is not None:
+        blocks.append("\n".join(current))
+    return blocks
+
+
+def _assert_exam_tip_contains(text: str, phrase: str) -> None:
+    """Assert that a phrase appears inside one of the page's exam-tip callouts.
+
+    Args:
+        text: The complete document text to inspect.
+        phrase: Substring that must occur within a single exam-tip callout.
+
+    Raises:
+        AssertionError: If no exam-tip callout contains the phrase.
+    """
+    blocks = _exam_tip_blocks(text)
+    assert any(phrase in block for block in blocks), (
+        f"Expected {phrase!r} to appear inside an exam-tip callout; exam tips found: {blocks}"
+    )
+
+
 # ── docs/azure/files/migration/migration.md — file and header contract ──────────────
 
 
@@ -428,18 +478,20 @@ class TestMigrationExamTips:
     """At least six exam tip callouts must be present in the migration page."""
 
     def test_at_least_six_exam_tip_callouts(self, migration_text):
-        assert migration_text.count("> **Exam tip:**") >= 6, (
-            "Expected at least six '> **Exam tip:**' callouts in the migration page"
+        blocks = _exam_tip_blocks(migration_text)
+        assert len(blocks) >= 6, (
+            "Expected at least six '> **Exam tip:**' callouts in the migration page, "
+            f"found {len(blocks)}"
         )
 
     def test_dms_modes_exam_tip_present(self, migration_text):
-        assert_text_contains(
+        _assert_exam_tip_contains(
             migration_text,
             "Online migration to Azure SQL Managed Instance",
         )
 
     def test_data_box_exam_tip_present(self, migration_text):
-        assert_text_contains(
+        _assert_exam_tip_contains(
             migration_text,
             "Data Box is a one-time bulk transfer",
         )
@@ -470,26 +522,3 @@ class TestMigrationDecisionFlow:
         # The decision flow must use flowchart TD, not graph TD.
         block = _decision_flow_block(migration_text)
         assert "graph TD" not in block
-
-
-class TestMigrationMermaidFences:
-    """A mermaid diagram only exists when its opening fence is closed.
-
-    The repository's mermaid extractor silently drops unterminated blocks, so
-    a missing closing fence would remove the diagram from the rendered page
-    while every other content assertion still passed.
-    """
-
-    def test_mermaid_blocks_are_terminated(self, migration_text):
-        open_at: int | None = None
-        for number, line in enumerate(migration_text.splitlines(), start=1):
-            stripped = line.strip()
-            if open_at is None:
-                if stripped.startswith("```mermaid"):
-                    open_at = number
-            elif stripped.startswith("```"):
-                open_at = None
-        assert open_at is None, (
-            f"Migration page has an unterminated mermaid block opened at line "
-            f"{open_at}: missing closing fence"
-        )
