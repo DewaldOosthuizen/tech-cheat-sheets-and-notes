@@ -3,12 +3,15 @@
   "version": "1.0.0",
   "description": "Technology cheat sheets and notes \u2014 Azure, AWS, Google Cloud, and Java",
   "private": true,
+  "engines": {
+    "node": ">=20"
+  },
   "devDependencies": {
     "@mermaid-js/mermaid-cli": "^12.2.0",
-    "puppeteer": "25.18.1"
+    "puppeteer": "25.19.0"
   },
   "dependencies": {
     "@vercel/analytics": "2.0.1",
-    "@vercel/speed-insights": "2.1.0"
+    "@vercel/speed-insights": "2.1.1"
   }
 }
