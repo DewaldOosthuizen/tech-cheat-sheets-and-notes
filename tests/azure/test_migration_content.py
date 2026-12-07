@@ -21,18 +21,52 @@ from conftest import REPO_ROOT, assert_text_contains, assert_text_not_contains
 MIGRATION_MD = REPO_ROOT / "docs" / "azure" / "files" / "migration" / "migration.md"
 
 
+def _is_delimiter_cell(cell: str) -> bool:
+    """Return True if a table cell is a valid markdown delimiter entry.
+
+    A delimiter cell may carry a leading and/or trailing colon for alignment and
+    must contain at least three dashes.
+
+    Args:
+        cell: The raw cell text from a delimiter row.
+
+    Returns:
+        True when the cell is a valid delimiter entry.
+    """
+    core = cell.strip().strip(":")
+    return len(core) >= 3 and set(core) == {"-"}
+
+
+def _is_table_separator_row(line: str) -> bool:
+    """Return True if a line is a markdown table delimiter row.
+
+    Args:
+        line: A candidate table row.
+
+    Returns:
+        True when every cell in the row is a valid delimiter entry.
+    """
+    cells = line.strip().strip("|").split("|")
+    return all(_is_delimiter_cell(cell) for cell in cells)
+
+
 def _table_separator_cell_count(text: str, header_fragment: str) -> int:
-    """Count the cells in the separator row that follows a table header.
+    """Count the cells in the delimiter row that follows a table header.
+
+    The row immediately after the header must be a valid delimiter row. A data
+    row (for example one that starts with '|' but contains text) is not accepted
+    in its place, so deleting the delimiter row cannot pass silently.
 
     Args:
         text: The complete document text to inspect.
         header_fragment: Unique substring identifying the header row.
 
     Returns:
-        The number of cells in the separator row.
+        The number of cells in the delimiter row.
 
     Raises:
-        AssertionError: If the header row is missing or no separator row follows it.
+        AssertionError: If the header row is missing or the next non-empty
+            table row is not a valid delimiter row.
     """
     lines = text.splitlines()
     header_index = next(
@@ -40,12 +74,16 @@ def _table_separator_cell_count(text: str, header_fragment: str) -> int:
         None,
     )
     assert header_index is not None, f"Missing table header containing {header_fragment!r}"
+
     for line in lines[header_index + 1 :]:
-        if not line.strip():
+        stripped = line.strip()
+        if not stripped:
             break
-        if line.lstrip().startswith("|"):
-            return len(line.strip().strip("|").split("|"))
-    raise AssertionError(f"No table separator row found after header {header_fragment!r}")
+        if not _is_table_separator_row(stripped):
+            break
+        return len(stripped.strip("|").split("|"))
+
+    raise AssertionError(f"No valid table delimiter row found after header {header_fragment!r}")
 
 
 @pytest.fixture(scope="module")
@@ -73,11 +111,18 @@ class TestMigrationFileExists:
 
 
 class TestMigrationHeader:
-    """The migration page must contain the # Migration top-level heading followed
-    by every required second-level section."""
+    """The migration page must begin with the '# Migration' top-level heading
+    followed by every required second-level section."""
 
     def test_top_level_heading_present(self, migration_text):
-        assert "# Migration" in migration_text
+        # Anchor to the start of the document: a plain '# Migration' substring would
+        # also match "### Migration Phases" and "## Migration Decision Flow".
+        lines = migration_text.splitlines()
+        assert lines, "Migration page is empty"
+        assert lines[0].strip() == "# Migration", (
+            "Migration page must begin with a '# Migration' top-level heading, "
+            f"found {lines[0].strip()!r}"
+        )
 
     def test_required_section_headings_present(self, migration_text):
         assert "## Azure Migration Services Overview" in migration_text
