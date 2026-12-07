@@ -21,6 +21,33 @@ from conftest import REPO_ROOT, assert_text_contains, assert_text_not_contains
 MIGRATION_MD = REPO_ROOT / "docs" / "azure" / "files" / "migration" / "migration.md"
 
 
+def _table_separator_cell_count(text: str, header_fragment: str) -> int:
+    """Count the cells in the separator row that follows a table header.
+
+    Args:
+        text: The complete document text to inspect.
+        header_fragment: Unique substring identifying the header row.
+
+    Returns:
+        The number of cells in the separator row.
+
+    Raises:
+        AssertionError: If the header row is missing or no separator row follows it.
+    """
+    lines = text.splitlines()
+    header_index = next(
+        (index for index, line in enumerate(lines) if header_fragment in line),
+        None,
+    )
+    assert header_index is not None, f"Missing table header containing {header_fragment!r}"
+    for line in lines[header_index + 1 :]:
+        if not line.strip():
+            break
+        if line.lstrip().startswith("|"):
+            return len(line.strip().strip("|").split("|"))
+    raise AssertionError(f"No table separator row found after header {header_fragment!r}")
+
+
 @pytest.fixture(scope="module")
 def migration_text():
     """Return the full text of the Azure Migration page."""
@@ -112,7 +139,8 @@ class TestMigrationTables:
         )
 
     def test_service_comparison_separator_row(self, migration_text):
-        assert "| --- | --- | --- | --- |" in migration_text
+        header = "| Service | Abbreviation | Source Type | Pattern | Key Capability |"
+        assert _table_separator_cell_count(migration_text, header) == 5
 
     def test_migration_phases_table_present(self, migration_text):
         assert "| Phase | Activity | Tools Used |" in migration_text

@@ -68,9 +68,3 @@ fail_under = 90
 [tool.pytest.ini_options]
 # Add tests/ to sys.path so test modules can import shared helpers from conftest.
 pythonpath = ["tests"]
-
-# The headless CI environment has no Qt application platform, but pytest-qt is
-# auto-loaded by pytest and hard-errors at collection time unless PyQt/PySide
-# is importable. Disable the auto-load so `make ci` (python-test step) stays
-# green regardless of the PYTHONPATH environment.
-addopts = "-p no:pytestqt"

@@ -124,7 +124,7 @@ python-audit: venv ## Scan Python dependencies for known vulnerabilities
 # Default: uses the venv created from $(PYTHON) (python3 unless overridden).
 python-test: venv ## Run tests with coverage using the default Python version
 	@echo "--- python-test ($(PY)) ---"
-	env -u PYTHONPATH $(VENV_BIN)/pytest tests/ -v \
+	$(VENV_BIN)/pytest tests/ -v \
 	  --cov=scripts --cov-report=term-missing --cov-fail-under=90
 
 # Per-version targets — each builds its own isolated venv in .venv-<ver>.
