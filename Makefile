@@ -83,9 +83,12 @@ ensure-uv: venv ## Install uv in the project venv when absent
 	@if [ ! -x "$(UV)" ]; then $(PIP) install uv; fi
 
 # ── markdownlint ──────────────────────────────────────────────────────────────
-markdownlint: ## Lint Markdown files
+# The CLI is a pinned devDependency (the same version the PR Gate action
+# bundles). npm-deps guarantees a clean install so the target never falls
+# back to npx fetching a different release from the registry.
+markdownlint: npm-deps ## Lint Markdown files with the pinned CLI
 	@echo "--- markdownlint ---"
-	npx markdownlint-cli2 $(MD_GLOBS)
+	node_modules/.bin/markdownlint-cli2 $(MD_GLOBS) --config .markdownlint-cli2.yaml
 
 # ── Mermaid check ─────────────────────────────────────────────────────────────
 puppeteer-config: ## Configure Puppeteer for sandboxed environments
