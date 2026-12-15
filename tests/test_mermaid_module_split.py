@@ -18,6 +18,7 @@ from __future__ import annotations
 import ast
 import importlib
 import inspect
+from typing import ClassVar
 from unittest.mock import patch
 
 import mermaid_discovery
@@ -91,16 +92,18 @@ class TestExistenceCheckInvariant:
     creeps back into the three modules.
     """
 
-    GUARDED_FUNCTIONS = (
+    GUARDED_FUNCTIONS: ClassVar[tuple[tuple[str, str], ...]] = (
         ("mermaid_validation", "_run_mmdc"),
         ("mermaid_validation", "_validate_mmd_file"),
         ("validate_mermaid", "_discover_work_items"),
     )
-    RAW_PREDICATES = {"exists", "is_file", "is_dir"}
-    OS_PATH_CALLS = {"os.path.exists", "os.path.isfile", "os.path.isdir"}
+    RAW_PREDICATES: ClassVar[frozenset[str]] = frozenset({"exists", "is_file", "is_dir"})
+    OS_PATH_CALLS: ClassVar[frozenset[str]] = frozenset(
+        {"os.path.exists", "os.path.isfile", "os.path.isdir"}
+    )
     # The optional Puppeteer config is allowed to exist as a directory and must
     # still be handed to mmdc, so its .exists() is the single permitted raw call.
-    ALLOWED_RAW_CALLS = {"_run_mmdc": {"PUPPETEER_CONFIG.exists"}}
+    ALLOWED_RAW_CALLS: ClassVar[dict[str, set[str]]] = {"_run_mmdc": {"PUPPETEER_CONFIG.exists"}}
 
     @staticmethod
     def _dotted_name(node):
@@ -118,7 +121,9 @@ class TestExistenceCheckInvariant:
     def _function(cls, module_name, function_name):
         tree = ast.parse(inspect.getsource(importlib.import_module(module_name)))
         for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == function_name:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == (
+                function_name
+            ):
                 return node
         raise AssertionError(f"{module_name} does not define {function_name}")
 

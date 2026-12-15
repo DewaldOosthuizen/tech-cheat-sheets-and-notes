@@ -616,68 +616,71 @@ class TestRunMmdcOutputDirectory:
     def test_directory_at_svg_path_returns_false_with_degenerate_message(self):
         import subprocess
 
-        created: list[Path] = []
+        artefacts: list[Path] = []
 
         def _succeed_and_create_directory(cmd, **kwargs):
             out_path = self._derive_out_path(cmd)
             out_path.mkdir()
-            created.append(out_path)
+            artefacts.append(out_path)
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
-        ok = None
-        message = None
         try:
             with (
                 patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
-                patch("mermaid_validation.subprocess.run", side_effect=_succeed_and_create_directory),
+                patch(
+                    "mermaid_validation.subprocess.run",
+                    side_effect=_succeed_and_create_directory,
+                ),
             ):
                 mock_cfg.exists.return_value = False
                 ok, message = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
+            assert ok is False
+            assert (
+                message == "mmdc produced an empty/degenerate SVG (possible silent render failure)"
+            )
         finally:
-            for path in created:
+            for path in artefacts:
                 shutil.rmtree(path, ignore_errors=True)
-
-        assert ok is False
-        assert message == "mmdc produced an empty/degenerate SVG (possible silent render failure)"
 
     def test_directory_at_svg_path_is_not_removed_by_cleanup(self):
         """Cleanup leaves a directory alone instead of raising IsADirectoryError."""
         import subprocess
 
-        created: list[Path] = []
+        artefacts: list[Path] = []
 
         def _succeed_and_create_directory(cmd, **kwargs):
             out_path = self._derive_out_path(cmd)
             out_path.mkdir()
-            created.append(out_path)
+            artefacts.append(out_path)
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
-        ok = None
         try:
             with (
                 patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
-                patch("mermaid_validation.subprocess.run", side_effect=_succeed_and_create_directory),
+                patch(
+                    "mermaid_validation.subprocess.run",
+                    side_effect=_succeed_and_create_directory,
+                ),
             ):
                 mock_cfg.exists.return_value = False
                 ok, _ = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
+            assert ok is False
+            assert artefacts, "expected the mock to create the .svg directory"
+            assert artefacts[0].is_dir()
         finally:
-            for path in created:
+            for path in artefacts:
                 shutil.rmtree(path, ignore_errors=True)
-
-        assert ok is False
-        assert created, "expected the mock to create the .svg directory"
-        assert created[0].is_dir()
 
     def test_regular_svg_output_is_removed_after_success(self):
         """A regular SVG output is still cleaned up after a successful run."""
         import subprocess
 
-        created: list[Path] = []
+        artefacts: list[Path] = []
 
         def _write_svg_and_succeed(cmd, **kwargs):
             out_path = self._derive_out_path(cmd)
             out_path.write_bytes(b"<svg>" + b"x" * 200 + b"</svg>")
-            created.append(out_path)
+            artefacts.append(out_path)
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         ok = None
@@ -685,23 +688,25 @@ class TestRunMmdcOutputDirectory:
         try:
             with (
                 patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
-                patch("mermaid_validation.subprocess.run", side_effect=_write_svg_and_succeed),
+                patch(
+                    "mermaid_validation.subprocess.run",
+                    side_effect=_write_svg_and_succeed,
+                ),
             ):
                 mock_cfg.exists.return_value = False
                 ok, message = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
+            assert ok is True
+            assert message == ""
+            assert artefacts and not artefacts[0].exists()
         finally:
-            for path in created:
+            for path in artefacts:
                 path.unlink(missing_ok=True)
-
-        assert ok is True
-        assert message == ""
-        assert created and not created[0].exists()
 
     def test_symlink_to_regular_file_output_is_removed_after_success(self):
         """Cleanup still removes a symlink that points at a regular file."""
         import subprocess
 
-        artifacts: list[Path] = []
+        artefacts: list[Path] = []
 
         def _write_svg_and_succeed(cmd, **kwargs):
             out_path = self._derive_out_path(cmd)
@@ -709,25 +714,27 @@ class TestRunMmdcOutputDirectory:
             target.write_bytes(b"<svg>" + b"x" * 200 + b"</svg>")
             out_path.symlink_to(target)
             out_path.write_bytes(b"<svg>" + b"x" * 200 + b"</svg>")
-            artifacts.extend([out_path, target])
+            artefacts.extend([out_path, target])
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         ok = None
         try:
             with (
                 patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
-                patch("mermaid_validation.subprocess.run", side_effect=_write_svg_and_succeed),
+                patch(
+                    "mermaid_validation.subprocess.run",
+                    side_effect=_write_svg_and_succeed,
+                ),
             ):
                 mock_cfg.exists.return_value = False
                 ok, _ = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
+            assert ok is True
+            assert artefacts
+            assert not artefacts[0].exists()
+            assert not artefacts[0].is_symlink()
         finally:
-            for path in artifacts:
+            for path in artefacts:
                 path.unlink(missing_ok=True)
-
-        assert ok is True
-        assert artifacts
-        assert not artifacts[0].exists()
-        assert not artifacts[0].is_symlink()
 
 
 _REAL_MD = "docs/azure/files/networking/networking.md"

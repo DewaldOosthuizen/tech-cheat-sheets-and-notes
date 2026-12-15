@@ -32,6 +32,7 @@ from mermaid_validation import (
     _validate_mmd_file,
     validate_block,
 )
+from path_utils import is_regular_file
 
 # Names re-exported for backward compatibility with callers that imported them
 # from this module before the discovery/validation split.  This list is a ruff
@@ -131,7 +132,7 @@ def _discover_work_items(md_paths, repo_root):
             continue
 
         # Markdown file — extract (and expand snippets) then validate
-        if not path.is_file():
+        if not is_regular_file(path):
             print(f"Error: file not found: {md_path}", file=sys.stderr)
             return None
         resolved = path.resolve()

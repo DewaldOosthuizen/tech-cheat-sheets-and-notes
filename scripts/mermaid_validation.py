@@ -44,6 +44,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from path_utils import is_regular_file
+
 _default_puppeteer_config = Path(tempfile.gettempdir()) / "puppeteer-config.json"
 PUPPETEER_CONFIG = Path(os.environ.get("PUPPETEER_CONFIG_FILE", str(_default_puppeteer_config)))
 
@@ -85,6 +87,8 @@ def _run_mmdc(diagram_src: str, timeout: int) -> tuple[bool, str]:
     out_path = tmp_path.with_suffix(".svg")
     try:
         cmd = ["mmdc", "--input", str(tmp_path), "--output", str(out_path)]
+        # Optional config: exists() is intentional, because is_file() would silently
+        # drop --puppeteerConfigFile when the path is a directory.
         if PUPPETEER_CONFIG.exists():
             cmd += ["--puppeteerConfigFile", str(PUPPETEER_CONFIG)]
         result = subprocess.run(
@@ -94,7 +98,7 @@ def _run_mmdc(diagram_src: str, timeout: int) -> tuple[bool, str]:
             timeout=timeout,
         )
         if result.returncode == 0:
-            if not out_path.exists() or out_path.stat().st_size < MIN_VALID_SVG_SIZE_BYTES:
+            if not is_regular_file(out_path) or out_path.stat().st_size < MIN_VALID_SVG_SIZE_BYTES:
                 return (
                     False,
                     "mmdc produced an empty/degenerate SVG (possible silent render failure)",
@@ -108,13 +112,16 @@ def _run_mmdc(diagram_src: str, timeout: int) -> tuple[bool, str]:
         return (False, "mmdc binary not found on PATH")
     finally:
         tmp_path.unlink(missing_ok=True)
-        out_path.unlink(missing_ok=True)
+        # Leave a directory at the generated SVG name alone: unlink() would
+        # raise IsADirectoryError and it is not the tool's to remove.
+        if is_regular_file(out_path):
+            out_path.unlink(missing_ok=True)
 
 
 def _validate_mmd_file(mmd_path: str, repo_root: Path) -> int:
     """Validate a standalone .mmd file.  Returns 0 (pass) or 1 (fail)."""
     path = Path(mmd_path)
-    if not path.is_file():
+    if not is_regular_file(path):
         print(f"Error: file not found: {mmd_path}", file=sys.stderr)
         return 1
     resolved = path.resolve()
