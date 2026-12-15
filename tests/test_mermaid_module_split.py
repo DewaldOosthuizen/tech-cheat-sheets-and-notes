@@ -16,6 +16,7 @@ rest of the suite still imports.
 from __future__ import annotations
 
 import ast
+import importlib
 import inspect
 from unittest.mock import patch
 
@@ -53,6 +54,7 @@ class TestModuleBoundaries:
             "tempfile",
             "time",
             "pathlib",
+            "path_utils",
         }
 
     def test_wrapper_imports_only_orchestration_dependencies(self):
@@ -66,6 +68,7 @@ class TestModuleBoundaries:
             "pathlib",
             "mermaid_discovery",
             "mermaid_validation",
+            "path_utils",
         }
 
     def test_discovery_owns_snippet_expansion(self):
@@ -78,6 +81,82 @@ class TestModuleBoundaries:
     def test_wrapper_owns_orchestration(self):
         for name in ("run", "main", "parse_args"):
             assert getattr(validate_mermaid, name).__module__ == "validate_mermaid"
+
+
+class TestExistenceCheckInvariant:
+    """AC-1: one pathlib predicate is used at every existence decision site.
+
+    These are AST assertions rather than source greps: they fail if a guard
+    reverts to a bare ``Path.is_file()``/``Path.exists()`` or if ``os.path``
+    creeps back into the three modules.
+    """
+
+    GUARDED_FUNCTIONS = (
+        ("mermaid_validation", "_run_mmdc"),
+        ("mermaid_validation", "_validate_mmd_file"),
+        ("validate_mermaid", "_discover_work_items"),
+    )
+    RAW_PREDICATES = {"exists", "is_file", "is_dir"}
+    OS_PATH_CALLS = {"os.path.exists", "os.path.isfile", "os.path.isdir"}
+    # The optional Puppeteer config is allowed to exist as a directory and must
+    # still be handed to mmdc, so its .exists() is the single permitted raw call.
+    ALLOWED_RAW_CALLS = {"_run_mmdc": {"PUPPETEER_CONFIG.exists"}}
+
+    @staticmethod
+    def _dotted_name(node):
+        """Return the dotted name of a simple expression, or "" if it is not one."""
+        parts = []
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if isinstance(node, ast.Name):
+            parts.append(node.id)
+            return ".".join(reversed(parts))
+        return ""
+
+    @classmethod
+    def _function(cls, module_name, function_name):
+        tree = ast.parse(inspect.getsource(importlib.import_module(module_name)))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == function_name:
+                return node
+        raise AssertionError(f"{module_name} does not define {function_name}")
+
+    def test_no_os_path_calls_in_the_three_modules(self):
+        for module_name in ("mermaid_validation", "mermaid_discovery", "validate_mermaid"):
+            tree = ast.parse(inspect.getsource(importlib.import_module(module_name)))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    dotted = self._dotted_name(node.func)
+                    assert dotted not in self.OS_PATH_CALLS, (
+                        f"{module_name}:{node.lineno} must not call {dotted}"
+                    )
+
+    def test_guarded_functions_call_the_shared_helper(self):
+        for module_name, function_name in self.GUARDED_FUNCTIONS:
+            func = self._function(module_name, function_name)
+            called = {
+                self._dotted_name(node.func)
+                for node in ast.walk(func)
+                if isinstance(node, ast.Call)
+            }
+            assert "is_regular_file" in called, (
+                f"{module_name}.{function_name} must call is_regular_file()"
+            )
+
+    def test_guarded_functions_do_not_use_raw_path_predicates(self):
+        for module_name, function_name in self.GUARDED_FUNCTIONS:
+            func = self._function(module_name, function_name)
+            allowed = self.ALLOWED_RAW_CALLS.get(function_name, set())
+            for node in ast.walk(func):
+                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                    continue
+                if node.func.attr not in self.RAW_PREDICATES:
+                    continue
+                dotted = self._dotted_name(node.func)
+                assert dotted in allowed, (
+                    f"{module_name}.{function_name}:{node.lineno} must not call {dotted}()"
+                )
 
 
 class TestReExportSurface:

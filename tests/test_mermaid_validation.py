@@ -1,7 +1,9 @@
 """Tests for error handling and exit-code reporting in validate_mermaid.py."""
 
+import os
 import re
 import shutil
+from pathlib import Path
 from unittest.mock import patch
 
 import mermaid_discovery
@@ -9,6 +11,7 @@ import mermaid_validation
 import pytest
 import validate_mermaid
 from conftest import REPO_ROOT
+from path_utils import is_regular_file
 
 MAKEFILE = REPO_ROOT / "Makefile"
 RELEASE_YML = REPO_ROOT / ".github" / "workflows" / "release.yml"
@@ -146,15 +149,16 @@ class TestPathlibRefactor:
         assert "os.path.exists" not in src, "_run_mmdc must not use os.path.exists"
         assert "unlink(missing_ok=True)" in src
 
-    def test_discover_work_items_uses_pathlib_is_file(self):
-        """File existence checks must use Path.is_file(), not os.path.isfile()."""
+    def test_discover_work_items_uses_the_regular_file_helper(self):
+        """_discover_work_items must route existence checks through is_regular_file."""
         import inspect
 
         import validate_mermaid as vm
 
         src = inspect.getsource(vm._discover_work_items)
         assert "os.path.isfile" not in src, "_discover_work_items must not use os.path.isfile"
-        assert ".is_file()" in src
+        assert "is_regular_file(" in src
+        assert ".is_file()" not in src
 
     def test_import_os_present_in_validation_module(self):
         """mermaid_validation must import os (needed for os.environ.get in PUPPETEER_CONFIG)."""
@@ -181,6 +185,125 @@ class TestPathlibRefactor:
         src = inspect.getsource(mermaid_validation._run_mmdc)
         assert '.replace(".mmd"' not in src, "must not use string.replace for suffix"
         assert "with_suffix" in src
+
+
+class TestPathUtils:
+    """Semantics of the single pathlib existence predicate (AC-2, AC-3)."""
+
+    def test_returns_true_for_a_regular_file(self, tmp_path):
+        regular = tmp_path / "diagram.mmd"
+        regular.write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        assert is_regular_file(regular) is True
+
+    def test_returns_true_for_a_string_path(self, tmp_path):
+        regular = tmp_path / "diagram.mmd"
+        regular.write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        assert is_regular_file(str(regular)) is True
+
+    def test_returns_false_for_a_missing_path(self, tmp_path):
+        assert is_regular_file(tmp_path / "does-not-exist.mmd") is False
+
+    def test_returns_false_for_an_empty_directory(self, tmp_path):
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        assert is_regular_file(empty) is False
+
+    def test_returns_false_for_a_non_empty_directory(self, tmp_path):
+        """A directory must never be accepted as a file (the AC-3 guard)."""
+        directory = tmp_path / "diagrams"
+        directory.mkdir()
+        (directory / "one.mmd").write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        assert is_regular_file(directory) is False
+
+    def test_returns_true_for_a_symlink_to_a_regular_file(self, tmp_path):
+        target = tmp_path / "target.mmd"
+        target.write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        link = tmp_path / "link.mmd"
+        try:
+            os.symlink(target, link)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+        assert is_regular_file(link) is True
+
+    def test_returns_false_for_a_broken_symlink(self, tmp_path):
+        link = tmp_path / "broken.mmd"
+        try:
+            os.symlink(tmp_path / "missing.mmd", link)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+        assert is_regular_file(link) is False
+
+
+class TestInputGuardsRejectDirectories:
+    """Directory inputs must be rejected by every input guard (AC-2, AC-3)."""
+
+    def test_discover_work_items_returns_none_for_a_directory(self, tmp_path, capsys):
+        directory = tmp_path / "not-a-file.md"
+        directory.mkdir()
+        assert validate_mermaid._discover_work_items([str(directory)], tmp_path) is None
+        captured = capsys.readouterr()
+        assert f"Error: file not found: {directory}" in captured.err
+
+    def test_validate_mmd_file_returns_1_for_a_directory(self, tmp_path, capsys):
+        directory = tmp_path / "not-a-file.mmd"
+        directory.mkdir()
+        assert mermaid_validation._validate_mmd_file(str(directory), tmp_path) == 1
+        captured = capsys.readouterr()
+        assert f"Error: file not found: {directory}" in captured.err
+
+    def test_run_returns_1_for_a_directory(self, tmp_path, capsys):
+        directory = tmp_path / "not-a-file.md"
+        directory.mkdir()
+        assert validate_mermaid.run([str(directory)]) == 1
+        captured = capsys.readouterr()
+        assert f"Error: file not found: {directory}" in captured.err
+
+    def test_run_returns_1_for_a_missing_path(self, capsys):
+        missing = "/nonexistent/path.md"
+        assert validate_mermaid.run([missing]) == 1
+        captured = capsys.readouterr()
+        assert f"Error: file not found: {missing}" in captured.err
+
+
+class TestInputGuardsAcceptRegularFiles:
+    """Existing regular files must still be accepted by every input guard (AC-2)."""
+
+    def test_discover_work_items_returns_work_items_for_a_markdown_file(self, tmp_path):
+        md = tmp_path / "page.md"
+        md.write_text("```mermaid\ngraph TD\n  A --> B\n```\n", encoding="utf-8")
+        work_items = validate_mermaid._discover_work_items([str(md)], tmp_path)
+        assert work_items is not None
+        assert len(work_items) == 1
+        source_path, index, diagram_src, is_mmd = work_items[0]
+        assert source_path == str(md)
+        assert index == 1
+        assert is_mmd is False
+        assert "A --> B" in diagram_src
+
+    def test_validate_mmd_file_returns_0_for_a_regular_file(self, tmp_path):
+        mmd = tmp_path / "flow.mmd"
+        mmd.write_text("flowchart LR\n  A-->B\n", encoding="utf-8")
+        with (
+            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.validate_block", return_value=(True, "")),
+        ):
+            mock_cfg.exists.return_value = False
+            assert mermaid_validation._validate_mmd_file(str(mmd), tmp_path) == 0
+
+    def test_validate_mmd_file_accepts_a_symlink_to_a_regular_file(self, tmp_path):
+        target = tmp_path / "flow.mmd"
+        target.write_text("flowchart LR\n  A-->B\n", encoding="utf-8")
+        link = tmp_path / "link.mmd"
+        try:
+            os.symlink(target, link)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+        with (
+            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.validate_block", return_value=(True, "")),
+        ):
+            mock_cfg.exists.return_value = False
+            assert mermaid_validation._validate_mmd_file(str(link), tmp_path) == 0
 
 
 _ONE_BLOCK = ["graph TD\n  A --> B\n"]
@@ -481,6 +604,130 @@ class TestValidateBlockDegenerateSvg:
             ok, msg = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is False
         assert msg == "mmdc produced an empty/degenerate SVG (possible silent render failure)"
+
+
+class TestRunMmdcOutputDirectory:
+    """The mmdc output guard rejects a directory at the generated .svg path (AC-2 exception)."""
+
+    @staticmethod
+    def _derive_out_path(cmd):
+        return Path(cmd[cmd.index("--input") + 1]).with_suffix(".svg")
+
+    def test_directory_at_svg_path_returns_false_with_degenerate_message(self):
+        import subprocess
+
+        created: list[Path] = []
+
+        def _succeed_and_create_directory(cmd, **kwargs):
+            out_path = self._derive_out_path(cmd)
+            out_path.mkdir()
+            created.append(out_path)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        ok = None
+        message = None
+        try:
+            with (
+                patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+                patch("mermaid_validation.subprocess.run", side_effect=_succeed_and_create_directory),
+            ):
+                mock_cfg.exists.return_value = False
+                ok, message = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
+        finally:
+            for path in created:
+                shutil.rmtree(path, ignore_errors=True)
+
+        assert ok is False
+        assert message == "mmdc produced an empty/degenerate SVG (possible silent render failure)"
+
+    def test_directory_at_svg_path_is_not_removed_by_cleanup(self):
+        """Cleanup leaves a directory alone instead of raising IsADirectoryError."""
+        import subprocess
+
+        created: list[Path] = []
+
+        def _succeed_and_create_directory(cmd, **kwargs):
+            out_path = self._derive_out_path(cmd)
+            out_path.mkdir()
+            created.append(out_path)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        ok = None
+        try:
+            with (
+                patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+                patch("mermaid_validation.subprocess.run", side_effect=_succeed_and_create_directory),
+            ):
+                mock_cfg.exists.return_value = False
+                ok, _ = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
+        finally:
+            for path in created:
+                shutil.rmtree(path, ignore_errors=True)
+
+        assert ok is False
+        assert created, "expected the mock to create the .svg directory"
+        assert created[0].is_dir()
+
+    def test_regular_svg_output_is_removed_after_success(self):
+        """A regular SVG output is still cleaned up after a successful run."""
+        import subprocess
+
+        created: list[Path] = []
+
+        def _write_svg_and_succeed(cmd, **kwargs):
+            out_path = self._derive_out_path(cmd)
+            out_path.write_bytes(b"<svg>" + b"x" * 200 + b"</svg>")
+            created.append(out_path)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        ok = None
+        message = None
+        try:
+            with (
+                patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+                patch("mermaid_validation.subprocess.run", side_effect=_write_svg_and_succeed),
+            ):
+                mock_cfg.exists.return_value = False
+                ok, message = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
+        finally:
+            for path in created:
+                path.unlink(missing_ok=True)
+
+        assert ok is True
+        assert message == ""
+        assert created and not created[0].exists()
+
+    def test_symlink_to_regular_file_output_is_removed_after_success(self):
+        """Cleanup still removes a symlink that points at a regular file."""
+        import subprocess
+
+        artifacts: list[Path] = []
+
+        def _write_svg_and_succeed(cmd, **kwargs):
+            out_path = self._derive_out_path(cmd)
+            target = out_path.with_name("output-real.svg")
+            target.write_bytes(b"<svg>" + b"x" * 200 + b"</svg>")
+            out_path.symlink_to(target)
+            out_path.write_bytes(b"<svg>" + b"x" * 200 + b"</svg>")
+            artifacts.extend([out_path, target])
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        ok = None
+        try:
+            with (
+                patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+                patch("mermaid_validation.subprocess.run", side_effect=_write_svg_and_succeed),
+            ):
+                mock_cfg.exists.return_value = False
+                ok, _ = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
+        finally:
+            for path in artifacts:
+                path.unlink(missing_ok=True)
+
+        assert ok is True
+        assert artifacts
+        assert not artifacts[0].exists()
+        assert not artifacts[0].is_symlink()
 
 
 _REAL_MD = "docs/azure/files/networking/networking.md"
