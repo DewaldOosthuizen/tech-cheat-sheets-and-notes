@@ -242,7 +242,7 @@ update-docs-reqs: ensure-uv ## Regenerate requirements-docs.txt from uv.lock
 		echo "# Minimal Python dependencies for building the MkDocs documentation site." > requirements-docs.txt.tmp && \
 		echo "#" >> requirements-docs.txt.tmp && \
 		echo "# This file is auto-generated from uv.lock via:" >> requirements-docs.txt.tmp && \
-		echo "#   uv export --format requirements.txt --output-file requirements-docs.txt --extra docs --no-dev --no-header --python 3.12" >> requirements-docs.txt.tmp && \
+		echo "#   uv export --format requirements.txt --extra docs --no-dev --no-header --python 3.12 (stdout redirected to requirements-docs.txt)" >> requirements-docs.txt.tmp && \
 		echo "#" >> requirements-docs.txt.tmp && \
 		echo "# Do not edit manually. To add or update documentation dependencies, edit" >> requirements-docs.txt.tmp && \
 		echo "# pyproject.toml [project.optional-dependencies] docs, then run" >> requirements-docs.txt.tmp && \
