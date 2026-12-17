@@ -18,7 +18,7 @@ import mermaid_validation
 import pytest
 import validate_mermaid
 from conftest import REPO_ROOT
-from path_utils import is_regular_file
+from path_utils import is_regular_file, regular_file_error
 
 MAKEFILE = REPO_ROOT / "Makefile"
 RELEASE_YML = REPO_ROOT / ".github" / "workflows" / "release.yml"
@@ -187,14 +187,14 @@ class TestPathlibRefactor:
         assert "unlink(missing_ok=True)" in src
 
     def test_discover_work_items_uses_the_regular_file_helper(self):
-        """_discover_work_items must route existence checks through is_regular_file."""
+        """_discover_work_items must route input guards through path_utils."""
         import inspect
 
         import validate_mermaid as vm
 
         src = inspect.getsource(vm._discover_work_items)
         assert "os.path.isfile" not in src, "_discover_work_items must not use os.path.isfile"
-        assert "is_regular_file(" in src
+        assert "regular_file_error(" in src
         assert ".is_file()" not in src
 
     def test_import_os_present_in_validation_module(self):
@@ -270,6 +270,10 @@ class TestPathUtils:
             pytest.skip(f"symlinks unavailable: {exc}")
         assert is_regular_file(link) is False
 
+    def test_returns_false_for_a_path_with_an_embedded_null_byte(self, tmp_path):
+        """A null byte makes stat raise ValueError; the helper must not propagate it."""
+        assert is_regular_file(tmp_path / "bad\x00name.mmd") is False
+
     def test_returns_false_for_a_fifo(self, tmp_path):
         """A FIFO must be rejected by stat() alone, without blocking on open()."""
         fifo = tmp_path / "pipe.mmd"
@@ -289,12 +293,27 @@ class TestPathUtils:
             pytest.skip(f"symlinks unavailable: {exc}")
         assert is_regular_file(link) is False
 
+    def test_regular_file_error_is_none_for_a_regular_file(self, tmp_path):
+        regular = tmp_path / "flow.mmd"
+        regular.write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        assert regular_file_error(regular) is None
+
+    def test_regular_file_error_names_a_missing_path(self, tmp_path):
+        missing = tmp_path / "missing.mmd"
+        assert regular_file_error(missing) == f"file not found: {missing}"
+
+    def test_regular_file_error_names_a_non_regular_path(self, tmp_path):
+        directory = tmp_path / "dir.mmd"
+        directory.mkdir()
+        assert regular_file_error(directory) == f"not a regular file: {directory}"
+
 
 class TestInputGuardsRejectDirectories:
-    """Markdown directory inputs are rejected by both guards (AC-2, AC-3).
+    """Directory inputs must be rejected by every input guard (AC-2, AC-3).
 
     ``_discover_work_items`` and ``_validate_mmd_file`` must return None / 1
-    and print the friendly "file not found" message rather than a raw OSError.
+    and print the friendly "not a regular file" message rather than a raw
+    OSError or a misleading "file not found".
     """
 
     def test_discover_work_items_returns_none_for_a_directory(self, tmp_path, capsys):
@@ -302,21 +321,21 @@ class TestInputGuardsRejectDirectories:
         directory.mkdir()
         assert validate_mermaid._discover_work_items([str(directory)], tmp_path) is None
         captured = capsys.readouterr()
-        assert f"Error: file not found: {directory}" in captured.err
+        assert f"Error: not a regular file: {directory}" in captured.err
 
     def test_validate_mmd_file_returns_1_for_a_directory(self, tmp_path, capsys):
         directory = tmp_path / "not-a-file.mmd"
         directory.mkdir()
         assert mermaid_validation._validate_mmd_file(str(directory), tmp_path) == 1
         captured = capsys.readouterr()
-        assert f"Error: file not found: {directory}" in captured.err
+        assert f"Error: not a regular file: {directory}" in captured.err
 
     def test_run_returns_1_for_a_directory(self, tmp_path, capsys):
         directory = tmp_path / "not-a-file.md"
         directory.mkdir()
         assert validate_mermaid.run([str(directory)]) == 1
         captured = capsys.readouterr()
-        assert f"Error: file not found: {directory}" in captured.err
+        assert f"Error: not a regular file: {directory}" in captured.err
 
     def test_run_returns_1_for_a_missing_path(self, capsys):
         missing = "/nonexistent/path.md"
@@ -385,7 +404,7 @@ class TestInputGuardsRejectNonRegularMmdFiles:
         directory.mkdir()
         assert validate_mermaid._discover_work_items([str(directory)], tmp_path) is None
         captured = capsys.readouterr()
-        assert f"Error: file not found: {directory}" in captured.err
+        assert f"Error: not a regular file: {directory}" in captured.err
 
     def test_discover_work_items_returns_none_for_a_dangling_mmd_symlink(self, tmp_path, capsys):
         link = tmp_path / "dangling.mmd"
@@ -402,7 +421,7 @@ class TestInputGuardsRejectNonRegularMmdFiles:
         directory.mkdir()
         assert validate_mermaid.run([str(directory)]) == 1
         captured = capsys.readouterr()
-        assert f"Error: file not found: {directory}" in captured.err
+        assert f"Error: not a regular file: {directory}" in captured.err
 
     def test_run_returns_1_for_a_dangling_mmd_symlink(self, tmp_path, capsys):
         link = tmp_path / "dangling.mmd"
@@ -420,14 +439,14 @@ class TestInputGuardsRejectNonRegularMmdFiles:
         result = _call_with_deadline(validate_mermaid._discover_work_items, [str(fifo)], tmp_path)
         assert result is None
         captured = capsys.readouterr()
-        assert f"Error: file not found: {fifo}" in captured.err
+        assert f"Error: not a regular file: {fifo}" in captured.err
 
     def test_run_returns_1_for_a_fifo_mmd(self, tmp_path, capsys):
         fifo = tmp_path / "blocked.mmd"
         self._make_fifo(fifo)
         assert _call_with_deadline(validate_mermaid.run, [str(fifo)]) == 1
         captured = capsys.readouterr()
-        assert f"Error: file not found: {fifo}" in captured.err
+        assert f"Error: not a regular file: {fifo}" in captured.err
 
     def test_discover_work_items_returns_none_for_a_device(self, tmp_path, capsys):
         device = Path("/dev/null")
@@ -435,7 +454,7 @@ class TestInputGuardsRejectNonRegularMmdFiles:
             pytest.skip("/dev/null is not available")
         assert validate_mermaid._discover_work_items([str(device)], tmp_path) is None
         captured = capsys.readouterr()
-        assert f"Error: file not found: {device}" in captured.err
+        assert f"Error: not a regular file: {device}" in captured.err
 
 
 _ONE_BLOCK = ["graph TD\n  A --> B\n"]
@@ -480,7 +499,6 @@ class TestRunFileReadErrors:
         md.write_text("# test", encoding="utf-8")
         error_msg = f"Cannot read {md}: permission denied"
         with (
-            patch("validate_mermaid.Path.is_file", return_value=True),
             patch("validate_mermaid._repo_root", return_value=tmp_path),
             patch(
                 "validate_mermaid.extract_mermaid_blocks",
@@ -495,7 +513,6 @@ class TestRunFileReadErrors:
         md.write_text("# test", encoding="utf-8")
         error_msg = f"Cannot read {md}: permission denied"
         with (
-            patch("validate_mermaid.Path.is_file", return_value=True),
             patch("validate_mermaid._repo_root", return_value=tmp_path),
             patch(
                 "validate_mermaid.extract_mermaid_blocks",
@@ -582,7 +599,6 @@ class TestMainHappyPath:
         with (
             patch("validate_mermaid.extract_mermaid_blocks", return_value=_ONE_BLOCK),
             patch("validate_mermaid.validate_block", return_value=(True, "")),
-            patch("validate_mermaid.Path.is_file", return_value=True),
         ):
             result = validate_mermaid.run(["docs/azure/files/networking/networking.md"])
         assert result == 0
@@ -597,7 +613,6 @@ class TestMainAggregateFail:
         with (
             patch("validate_mermaid.extract_mermaid_blocks", return_value=_ONE_BLOCK),
             patch("validate_mermaid.validate_block", return_value=(False, "syntax error")),
-            patch("validate_mermaid.Path.is_file", return_value=True),
         ):
             result = validate_mermaid.run(["docs/azure/files/networking/networking.md"])
         assert result == 1
@@ -606,7 +621,6 @@ class TestMainAggregateFail:
         with (
             patch("validate_mermaid.extract_mermaid_blocks", return_value=_ONE_BLOCK),
             patch("validate_mermaid.validate_block", return_value=(False, "syntax error")),
-            patch("validate_mermaid.Path.is_file", return_value=True),
         ):
             validate_mermaid.run(["docs/azure/files/networking/networking.md"])
         captured = capsys.readouterr()
@@ -619,7 +633,6 @@ class TestMainZeroBlocks:
     def test_run_returns_0_when_no_blocks_found(self):
         with (
             patch("validate_mermaid.extract_mermaid_blocks", return_value=[]),
-            patch("validate_mermaid.Path.is_file", return_value=True),
         ):
             result = validate_mermaid.run(["docs/azure/files/networking/networking.md"])
         assert result == 0
@@ -627,7 +640,6 @@ class TestMainZeroBlocks:
     def test_run_prints_warning_to_stderr_when_no_blocks_found(self, capsys):
         with (
             patch("validate_mermaid.extract_mermaid_blocks", return_value=[]),
-            patch("validate_mermaid.Path.is_file", return_value=True),
         ):
             validate_mermaid.run(["docs/azure/files/networking/networking.md"])
         captured = capsys.readouterr()
@@ -649,7 +661,6 @@ class TestTraversalGuard:
             return original_resolve(self, strict=strict)
 
         with (
-            patch.object(Path, "is_file", return_value=True),
             patch.object(Path, "resolve", fake_resolve),
             patch("validate_mermaid._repo_root", return_value=Path("/tmp/fake-repo-root")),
         ):
@@ -695,7 +706,6 @@ class TestTraversalGuard:
         valid_path = str(repo_root / "docs" / "azure" / "files" / "networking" / "networking.md")
 
         with (
-            patch.object(Path, "is_file", return_value=True),
             patch(
                 "validate_mermaid.extract_mermaid_blocks",
                 return_value=["graph TD\n  A --> B\n"],
@@ -906,9 +916,9 @@ class TestMainMultiFile:
                 side_effect=[[], ["graph TD\n  A --> B\n"]],
             ),
             patch("validate_mermaid.validate_block", return_value=(True, "")),
-            # Fake paths: patch the shared predicate, not Path.is_file (the
-            # helper no longer calls it).
-            patch("validate_mermaid.is_regular_file", return_value=True),
+            # Fake paths: patch the shared guard, not Path.is_file (the guard
+            # no longer calls it).
+            patch("validate_mermaid.regular_file_error", return_value=None),
         ):
             result = validate_mermaid.run(["empty.md", "docs/azure/files/networking/networking.md"])
         assert result == 0
@@ -933,9 +943,10 @@ class TestExpandSnippetFileRead:
         result = mermaid_discovery._expand_snippet(block, tmp_path)
         assert result == snippet_content
 
-    def test_raises_runtime_error_when_file_unreadable(self, tmp_path):
+    def test_raises_runtime_error_when_snippet_target_missing(self, tmp_path):
+        """A missing target is not a regular file and must raise, not block."""
         block = '--8<-- "azure/diagrams/missing.mmd"'
-        with pytest.raises(RuntimeError, match="Cannot read snippet file"):
+        with pytest.raises(RuntimeError, match="not a regular file"):
             mermaid_discovery._expand_snippet(block, tmp_path)
 
 
@@ -946,6 +957,33 @@ class TestExpandSnippetsOSError:
         directive = '--8<-- "missing/file.md"'
         result = mermaid_discovery.expand_snippets(directive, tmp_path)
         assert result == directive
+
+
+class TestExpandSnippetNonRegular:
+    """A FIFO or device snippet target must never block the expander (AC-3)."""
+
+    @staticmethod
+    def _make_fifo(path: Path) -> None:
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("os.mkfifo is unavailable on this platform")
+        os.mkfifo(path)
+
+    def test_expand_snippets_leaves_a_fifo_directive_unexpanded(self, tmp_path):
+        fifo = tmp_path / "pipe.mmd"
+        self._make_fifo(fifo)
+        directive = '--8<-- "pipe.mmd"'
+        result = _call_with_deadline(mermaid_discovery.expand_snippets, directive, tmp_path)
+        assert result == directive
+
+    def test_extract_blocks_rejects_a_fifo_snippet_without_blocking(self, tmp_path):
+        fifo = tmp_path / "pipe.mmd"
+        self._make_fifo(fifo)
+        page = tmp_path / "page.md"
+        page.write_text('```mermaid\n--8<-- "pipe.mmd"\n```\n', encoding="utf-8")
+        with pytest.raises(RuntimeError, match="not a regular file"):
+            _call_with_deadline(
+                mermaid_discovery.extract_mermaid_blocks, str(page), snippet_base=tmp_path
+            )
 
 
 class TestExpandSnippetRejectsTraversal:
@@ -1037,9 +1075,9 @@ class TestValidateBlockStderrEmptyStdoutPresent:
                 "validate_mermaid.extract_mermaid_blocks",
                 return_value=["graph TD\n  A --> B\n"],
             ),
-            # Fake paths: patch the shared predicate, not Path.is_file (the
-            # helper no longer calls it).
-            patch("validate_mermaid.is_regular_file", return_value=True),
+            # Fake paths: patch the shared guard, not Path.is_file (the guard
+            # no longer calls it).
+            patch("validate_mermaid.regular_file_error", return_value=None),
         ):
             mock_cfg.exists.return_value = False
             validate_mermaid.run(["docs/test.md"])
@@ -1677,9 +1715,9 @@ class TestFailureAggregation:
         import validate_mermaid
 
         with (
-            # Fake paths: patch the shared predicate, not Path.is_file (the
-            # helper no longer calls it).
-            patch("validate_mermaid.is_regular_file", return_value=True),
+            # Fake paths: patch the shared guard, not Path.is_file (the guard
+            # no longer calls it).
+            patch("validate_mermaid.regular_file_error", return_value=None),
             patch(
                 "validate_mermaid.extract_mermaid_blocks",
                 side_effect=[

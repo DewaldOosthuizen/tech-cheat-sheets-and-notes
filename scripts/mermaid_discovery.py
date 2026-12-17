@@ -53,7 +53,9 @@ def _expand_snippet(block_src: str, base_dir: Path) -> str | None:
     *base_dir* must match the PyMdown Snippets ``base_path`` configured in
     mkdocs.yml (default: ``docs/``), NOT the Markdown file's parent directory.
 
-    Raises ``RuntimeError`` if the referenced file cannot be read.
+    Raises ``RuntimeError`` if the referenced file cannot be read or is not a
+    regular file (a directory, FIFO, socket or device would otherwise block or
+    raise a raw OSError on read).
     """
     stripped = block_src.strip()
     m = _FENCE_SNIPPET_RE.match(stripped)
@@ -63,6 +65,8 @@ def _expand_snippet(block_src: str, base_dir: Path) -> str | None:
     abs_path = (base_dir / rel_path).resolve()
     if not abs_path.is_relative_to(base_dir.resolve()):
         raise RuntimeError(f"Snippet path escapes base directory: {abs_path}")
+    if not is_regular_file(abs_path):
+        raise RuntimeError(f"Snippet target is not a regular file: {abs_path}")
     try:
         return abs_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
@@ -91,6 +95,10 @@ def expand_snippets(text: str, base: Path | None = None) -> str:
         rel = m.group(1)
         abs_path = (base / rel).resolve()
         if not abs_path.is_relative_to(base.resolve()):
+            return m.group(0)
+        # A FIFO or device at the snippet target would block read_text() with no
+        # timeout; leave such directives unexpanded, as missing files are.
+        if not is_regular_file(abs_path):
             return m.group(0)
         try:
             return abs_path.read_text(encoding="utf-8")

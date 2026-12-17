@@ -32,7 +32,7 @@ from mermaid_validation import (
     _validate_mmd_file,
     validate_block,
 )
-from path_utils import is_regular_file
+from path_utils import regular_file_error
 
 # Names re-exported for backward compatibility with callers that imported them
 # from this module before the discovery/validation split.  This list is a ruff
@@ -122,9 +122,11 @@ def _discover_work_items(md_paths, repo_root):
         path = Path(md_path)
         # Guard every input before any suffix-specific work.  A directory or a
         # dangling symlink named *.mmd must never reach read_text(), which would
-        # raise a raw OSError; a FIFO would block there with no timeout.
-        if not is_regular_file(path):
-            print(f"Error: file not found: {md_path}", file=sys.stderr)
+        # raise a raw OSError; a FIFO would block there with no timeout.  The
+        # message distinguishes a missing path from an existing non-regular one.
+        error = regular_file_error(path)
+        if error is not None:
+            print(f"Error: {error}", file=sys.stderr)
             return None
 
         if path.suffix == ".mmd":

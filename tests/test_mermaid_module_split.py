@@ -107,6 +107,10 @@ class TestExistenceCheckInvariant:
         ("validate_mermaid", "_discover_work_items"),
         ("mermaid_discovery", "discover_files"),
     )
+    # Every existence decision site routes through one of these shared
+    # path_utils helpers: the predicate for pure checks, the guard that also
+    # produces the error message for input rejection.
+    GUARD_HELPERS: ClassVar[frozenset[str]] = frozenset({"is_regular_file", "regular_file_error"})
     RAW_PREDICATES: ClassVar[frozenset[str]] = frozenset({"exists", "is_file", "is_dir"})
     OS_PATH_CALLS: ClassVar[frozenset[str]] = frozenset(
         {"os.path.exists", "os.path.isfile", "os.path.isdir"}
@@ -155,8 +159,8 @@ class TestExistenceCheckInvariant:
                 for node in ast.walk(func)
                 if isinstance(node, ast.Call)
             }
-            assert "is_regular_file" in called, (
-                f"{module_name}.{function_name} must call is_regular_file()"
+            assert bool(called & self.GUARD_HELPERS), (
+                f"{module_name}.{function_name} must call a path_utils guard helper"
             )
 
     def test_guarded_functions_do_not_use_raw_path_predicates(self):
@@ -247,7 +251,6 @@ class TestRunTupleNormalisation:
 
         with (
             patch("validate_mermaid._repo_root", return_value=tmp_path),
-            patch("validate_mermaid.Path.is_file", return_value=True),
             patch(
                 "validate_mermaid.extract_mermaid_blocks",
                 return_value=["graph TD\n  A --> B\n"],

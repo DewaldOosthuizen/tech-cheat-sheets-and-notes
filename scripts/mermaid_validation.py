@@ -44,7 +44,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from path_utils import is_regular_file
+from path_utils import is_regular_file, regular_file_error
 
 _default_puppeteer_config = Path(tempfile.gettempdir()) / "puppeteer-config.json"
 PUPPETEER_CONFIG = Path(os.environ.get("PUPPETEER_CONFIG_FILE", str(_default_puppeteer_config)))
@@ -126,8 +126,9 @@ def _run_mmdc(diagram_src: str, timeout: int) -> tuple[bool, str]:
 def _validate_mmd_file(mmd_path: str, repo_root: Path) -> int:
     """Validate a standalone .mmd file.  Returns 0 (pass) or 1 (fail)."""
     path = Path(mmd_path)
-    if not is_regular_file(path):
-        print(f"Error: file not found: {mmd_path}", file=sys.stderr)
+    error = regular_file_error(path)
+    if error is not None:
+        print(f"Error: {error}", file=sys.stderr)
         return 1
     resolved = path.resolve()
     if not (resolved == repo_root or resolved.is_relative_to(repo_root)):
