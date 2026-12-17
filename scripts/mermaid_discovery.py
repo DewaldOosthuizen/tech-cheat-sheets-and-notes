@@ -18,6 +18,8 @@ Standalone ``.mmd`` files are validated directly without any expansion step.
 import re
 from pathlib import Path
 
+from path_utils import is_regular_file
+
 # Pattern for a PyMdown snippets directive inside a mermaid fence:
 #   --8<-- "path/to/file.mmd"
 # or
@@ -165,7 +167,7 @@ def discover_files() -> tuple[list[str], list[str]]:
     mmd_files: list[str] = []
 
     for path in docs_dir.rglob("*"):
-        if not path.is_file():
+        if not is_regular_file(path):
             continue
         rel = str(path.relative_to(repo_root))
         if path.suffix == ".mmd":

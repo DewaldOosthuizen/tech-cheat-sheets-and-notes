@@ -1,8 +1,15 @@
-"""Tests for error handling and exit-code reporting in validate_mermaid.py."""
+"""Tests for the Mermaid validator: error handling, exit codes and input guards.
+
+Covers error handling and exit-code reporting in ``validate_mermaid.py``, the
+pathlib input guards (directories, dangling symlinks and FIFOs must be rejected
+before anything is read), ``path_utils.is_regular_file`` semantics, and the
+mmdc output cleanup and degenerate-SVG messages in ``mermaid_validation.py``.
+"""
 
 import os
 import re
 import shutil
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,6 +22,36 @@ from path_utils import is_regular_file
 
 MAKEFILE = REPO_ROOT / "Makefile"
 RELEASE_YML = REPO_ROOT / ".github" / "workflows" / "release.yml"
+
+
+def _call_with_deadline(func, *args, deadline: float = 5.0, **kwargs):
+    """Run *func* in a daemon thread with a wall-clock deadline.
+
+    A FIFO input must be rejected before it is opened; if it is not, the read
+    blocks forever.  Waiting on a thread with a deadline turns that hang into a
+    clear test failure instead of a stuck CI job.
+    """
+    result: object = None
+    error: BaseException | None = None
+
+    def _runner() -> None:
+        nonlocal result, error
+        try:
+            result = func(*args, **kwargs)
+        except BaseException as exc:
+            error = exc
+
+    thread = threading.Thread(target=_runner, daemon=True)
+    thread.start()
+    thread.join(deadline)
+    if thread.is_alive():
+        pytest.fail(
+            f"call blocked for {deadline}s — the input guard must reject "
+            "non-regular files before reading them"
+        )
+    if error is not None:
+        raise error
+    return result
 
 
 class TestMmdcNotFound:
@@ -233,9 +270,32 @@ class TestPathUtils:
             pytest.skip(f"symlinks unavailable: {exc}")
         assert is_regular_file(link) is False
 
+    def test_returns_false_for_a_fifo(self, tmp_path):
+        """A FIFO must be rejected by stat() alone, without blocking on open()."""
+        fifo = tmp_path / "pipe.mmd"
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("os.mkfifo is unavailable on this platform")
+        os.mkfifo(fifo)
+        assert is_regular_file(fifo) is False
+
+    def test_returns_false_for_a_symlink_to_a_directory(self, tmp_path):
+        """A symlink that resolves to a directory is not a regular file."""
+        directory = tmp_path / "dir.mmd"
+        directory.mkdir()
+        link = tmp_path / "dir-link.mmd"
+        try:
+            os.symlink(directory, link)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+        assert is_regular_file(link) is False
+
 
 class TestInputGuardsRejectDirectories:
-    """Directory inputs must be rejected by every input guard (AC-2, AC-3)."""
+    """Markdown directory inputs are rejected by both guards (AC-2, AC-3).
+
+    ``_discover_work_items`` and ``_validate_mmd_file`` must return None / 1
+    and print the friendly "file not found" message rather than a raw OSError.
+    """
 
     def test_discover_work_items_returns_none_for_a_directory(self, tmp_path, capsys):
         directory = tmp_path / "not-a-file.md"
@@ -304,6 +364,78 @@ class TestInputGuardsAcceptRegularFiles:
         ):
             mock_cfg.exists.return_value = False
             assert mermaid_validation._validate_mmd_file(str(link), tmp_path) == 0
+
+
+class TestInputGuardsRejectNonRegularMmdFiles:
+    """Non-regular .mmd inputs must be rejected before anything is read (AC-2).
+
+    The .mmd branch used to read the file before the existence guard, so a
+    directory or dangling symlink produced a raw OSError and a FIFO blocked
+    forever.  Every one of these must now exit 1 with the friendly message.
+    """
+
+    @staticmethod
+    def _make_fifo(path: Path) -> None:
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("os.mkfifo is unavailable on this platform")
+        os.mkfifo(path)
+
+    def test_discover_work_items_returns_none_for_an_mmd_directory(self, tmp_path, capsys):
+        directory = tmp_path / "not-a-file.mmd"
+        directory.mkdir()
+        assert validate_mermaid._discover_work_items([str(directory)], tmp_path) is None
+        captured = capsys.readouterr()
+        assert f"Error: file not found: {directory}" in captured.err
+
+    def test_discover_work_items_returns_none_for_a_dangling_mmd_symlink(self, tmp_path, capsys):
+        link = tmp_path / "dangling.mmd"
+        try:
+            os.symlink(tmp_path / "missing.mmd", link)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+        assert validate_mermaid._discover_work_items([str(link)], tmp_path) is None
+        captured = capsys.readouterr()
+        assert f"Error: file not found: {link}" in captured.err
+
+    def test_run_returns_1_for_an_mmd_directory(self, tmp_path, capsys):
+        directory = tmp_path / "not-a-file.mmd"
+        directory.mkdir()
+        assert validate_mermaid.run([str(directory)]) == 1
+        captured = capsys.readouterr()
+        assert f"Error: file not found: {directory}" in captured.err
+
+    def test_run_returns_1_for_a_dangling_mmd_symlink(self, tmp_path, capsys):
+        link = tmp_path / "dangling.mmd"
+        try:
+            os.symlink(tmp_path / "missing.mmd", link)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+        assert validate_mermaid.run([str(link)]) == 1
+        captured = capsys.readouterr()
+        assert f"Error: file not found: {link}" in captured.err
+
+    def test_discover_work_items_does_not_block_on_a_fifo_mmd(self, tmp_path, capsys):
+        fifo = tmp_path / "blocked.mmd"
+        self._make_fifo(fifo)
+        result = _call_with_deadline(validate_mermaid._discover_work_items, [str(fifo)], tmp_path)
+        assert result is None
+        captured = capsys.readouterr()
+        assert f"Error: file not found: {fifo}" in captured.err
+
+    def test_run_returns_1_for_a_fifo_mmd(self, tmp_path, capsys):
+        fifo = tmp_path / "blocked.mmd"
+        self._make_fifo(fifo)
+        assert _call_with_deadline(validate_mermaid.run, [str(fifo)]) == 1
+        captured = capsys.readouterr()
+        assert f"Error: file not found: {fifo}" in captured.err
+
+    def test_discover_work_items_returns_none_for_a_device(self, tmp_path, capsys):
+        device = Path("/dev/null")
+        if not device.exists():
+            pytest.skip("/dev/null is not available")
+        assert validate_mermaid._discover_work_items([str(device)], tmp_path) is None
+        captured = capsys.readouterr()
+        assert f"Error: file not found: {device}" in captured.err
 
 
 _ONE_BLOCK = ["graph TD\n  A --> B\n"]
@@ -613,7 +745,8 @@ class TestRunMmdcOutputDirectory:
     def _derive_out_path(cmd):
         return Path(cmd[cmd.index("--input") + 1]).with_suffix(".svg")
 
-    def test_directory_at_svg_path_returns_false_with_degenerate_message(self):
+    def test_directory_at_svg_path_returns_false_with_non_regular_message(self):
+        """A directory at the SVG path is reported as such, not as a silent render failure."""
         import subprocess
 
         artefacts: list[Path] = []
@@ -635,9 +768,7 @@ class TestRunMmdcOutputDirectory:
                 mock_cfg.exists.return_value = False
                 ok, message = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
             assert ok is False
-            assert (
-                message == "mmdc produced an empty/degenerate SVG (possible silent render failure)"
-            )
+            assert message == f"mmdc did not produce a regular output file: {artefacts[0]}"
         finally:
             for path in artefacts:
                 shutil.rmtree(path, ignore_errors=True)
@@ -775,7 +906,9 @@ class TestMainMultiFile:
                 side_effect=[[], ["graph TD\n  A --> B\n"]],
             ),
             patch("validate_mermaid.validate_block", return_value=(True, "")),
-            patch("validate_mermaid.Path.is_file", return_value=True),
+            # Fake paths: patch the shared predicate, not Path.is_file (the
+            # helper no longer calls it).
+            patch("validate_mermaid.is_regular_file", return_value=True),
         ):
             result = validate_mermaid.run(["empty.md", "docs/azure/files/networking/networking.md"])
         assert result == 0
@@ -904,7 +1037,9 @@ class TestValidateBlockStderrEmptyStdoutPresent:
                 "validate_mermaid.extract_mermaid_blocks",
                 return_value=["graph TD\n  A --> B\n"],
             ),
-            patch("validate_mermaid.Path.is_file", return_value=True),
+            # Fake paths: patch the shared predicate, not Path.is_file (the
+            # helper no longer calls it).
+            patch("validate_mermaid.is_regular_file", return_value=True),
         ):
             mock_cfg.exists.return_value = False
             validate_mermaid.run(["docs/test.md"])
@@ -1542,7 +1677,9 @@ class TestFailureAggregation:
         import validate_mermaid
 
         with (
-            patch("validate_mermaid.Path.is_file", return_value=True),
+            # Fake paths: patch the shared predicate, not Path.is_file (the
+            # helper no longer calls it).
+            patch("validate_mermaid.is_regular_file", return_value=True),
             patch(
                 "validate_mermaid.extract_mermaid_blocks",
                 side_effect=[

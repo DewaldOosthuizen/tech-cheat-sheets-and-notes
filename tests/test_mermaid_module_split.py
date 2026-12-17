@@ -43,8 +43,15 @@ class TestModuleBoundaries:
         return names
 
     def test_discovery_module_imports_only_discovery_dependencies(self):
-        """mermaid_discovery must not pull in the mmdc machinery."""
-        assert self._module_imports(mermaid_discovery) == {"re", "pathlib"}
+        """mermaid_discovery must not pull in the mmdc machinery.
+
+        ``path_utils`` is the shared existence predicate, not mmdc machinery.
+        """
+        assert self._module_imports(mermaid_discovery) == {
+            "re",
+            "pathlib",
+            "path_utils",
+        }
 
     def test_validation_module_imports_only_validation_dependencies(self):
         """mermaid_validation owns the subprocess/env machinery."""
@@ -89,13 +96,16 @@ class TestExistenceCheckInvariant:
 
     These are AST assertions rather than source greps: they fail if a guard
     reverts to a bare ``Path.is_file()``/``Path.exists()`` or if ``os.path``
-    creeps back into the three modules.
+    creeps back into the three modules.  The guarded list covers the discovery,
+    validation and orchestration modules so a raw predicate cannot hide in a
+    file that is only walked by the discovery loop.
     """
 
     GUARDED_FUNCTIONS: ClassVar[tuple[tuple[str, str], ...]] = (
         ("mermaid_validation", "_run_mmdc"),
         ("mermaid_validation", "_validate_mmd_file"),
         ("validate_mermaid", "_discover_work_items"),
+        ("mermaid_discovery", "discover_files"),
     )
     RAW_PREDICATES: ClassVar[frozenset[str]] = frozenset({"exists", "is_file", "is_dir"})
     OS_PATH_CALLS: ClassVar[frozenset[str]] = frozenset(

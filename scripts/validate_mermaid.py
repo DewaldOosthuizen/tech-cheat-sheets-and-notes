@@ -120,6 +120,13 @@ def _discover_work_items(md_paths, repo_root):
     work_items = []
     for md_path in all_paths:
         path = Path(md_path)
+        # Guard every input before any suffix-specific work.  A directory or a
+        # dangling symlink named *.mmd must never reach read_text(), which would
+        # raise a raw OSError; a FIFO would block there with no timeout.
+        if not is_regular_file(path):
+            print(f"Error: file not found: {md_path}", file=sys.stderr)
+            return None
+
         if path.suffix == ".mmd":
             # Standalone .mmd file — validated directly, no extraction.
             # Read the whole file content as the diagram source.
@@ -132,9 +139,6 @@ def _discover_work_items(md_paths, repo_root):
             continue
 
         # Markdown file — extract (and expand snippets) then validate
-        if not is_regular_file(path):
-            print(f"Error: file not found: {md_path}", file=sys.stderr)
-            return None
         resolved = path.resolve()
         if not (resolved == repo_root or resolved.is_relative_to(repo_root)):
             print(f"Error: path outside repository root: {md_path}", file=sys.stderr)

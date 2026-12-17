@@ -98,7 +98,12 @@ def _run_mmdc(diagram_src: str, timeout: int) -> tuple[bool, str]:
             timeout=timeout,
         )
         if result.returncode == 0:
-            if not is_regular_file(out_path) or out_path.stat().st_size < MIN_VALID_SVG_SIZE_BYTES:
+            if not is_regular_file(out_path):
+                # mmdc exited 0 but did not leave a regular file at the output
+                # path (a directory, FIFO or device).  That is not a silent
+                # render failure, so report what actually happened instead.
+                return False, f"mmdc did not produce a regular output file: {out_path}"
+            if out_path.stat().st_size < MIN_VALID_SVG_SIZE_BYTES:
                 return (
                     False,
                     "mmdc produced an empty/degenerate SVG (possible silent render failure)",
