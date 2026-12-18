@@ -107,8 +107,9 @@ def _discover_work_items(md_paths, repo_root):
     *is_mmd* is True for standalone .mmd files.
 
     Print per-file headers and WARNINGs to stdout / stderr as in the serial
-    version.  Returns None if a fatal error occurred (file not found, path
-    outside repository root, or extraction error).
+    version.  Returns None if a fatal error occurred (file not found, non-regular input
+    such as a directory or FIFO, path outside repository root, or extraction
+    error).
     """
     # Normalise the discover_files() 2-tuple back to a flat list.
     if isinstance(md_paths, tuple):

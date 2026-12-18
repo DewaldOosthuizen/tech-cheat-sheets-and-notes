@@ -7,22 +7,24 @@ symlinks, or resolving paths strictly) cannot drift between the discovery,
 validation and CLI layers.
 """
 
+import errno
 import os
 import stat
 from pathlib import Path
 
 
-def _stat(path: str | Path) -> os.stat_result | None:
-    """Stat *path*, returning None when it cannot be stat'ed at all.
+def _stat(path: str | Path) -> os.stat_result | OSError | ValueError:
+    """Stat *path*, returning the result or the exception that prevented it.
 
-    Missing paths, broken symlinks, permission errors and paths containing an
-    embedded null byte all return None: an input that cannot be stat'ed cannot
-    be a regular file.  Note that a null byte raises ValueError, not OSError.
+    The exception is one of ``OSError`` (missing ENOENT/ENOTDIR, inaccessible
+    EACCES, symlink loop ELOOP) or ``ValueError`` (an embedded null byte).
+    Callers map it to a user-facing reason rather than lumping every failure
+    into "file not found", which is only accurate for ENOENT/ENOTDIR.
     """
     try:
         return os.stat(path)
-    except (OSError, ValueError):
-        return None
+    except (OSError, ValueError) as exc:
+        return exc
 
 
 def regular_file_error(path: str | Path) -> str | None:
@@ -31,12 +33,17 @@ def regular_file_error(path: str | Path) -> str | None:
     The returned string is ready to print after "Error: " on stderr.  It
     distinguishes a missing path (including a dangling symlink) from a path
     that exists but is not a regular file (a directory, FIFO, socket or
-    device), which callers cannot tell apart with a plain boolean.
+    device), and reports other stat failures (EACCES, ELOOP, an embedded null
+    byte) separately because those are neither "missing" nor "not regular".
     """
-    st = _stat(path)
-    if st is None:
-        return f"file not found: {path}"
-    if stat.S_ISREG(st.st_mode):
+    result = _stat(path)
+    if isinstance(result, (OSError, ValueError)):
+        if isinstance(result, ValueError):
+            return f"cannot stat path: {path}: {result}"
+        if result.errno in (errno.ENOENT, errno.ENOTDIR):
+            return f"file not found: {path}"
+        return f"cannot stat path: {path}: {result.strerror}"
+    if stat.S_ISREG(result.st_mode):
         return None
     return f"not a regular file: {path}"
 

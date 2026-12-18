@@ -307,6 +307,43 @@ class TestPathUtils:
         directory.mkdir()
         assert regular_file_error(directory) == f"not a regular file: {directory}"
 
+    def test_regular_file_error_treats_enotdir_as_not_found(self, tmp_path):
+        regular = tmp_path / "file.mmd"
+        regular.write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        missing_child = regular / "child.mmd"
+        assert regular_file_error(missing_child) == f"file not found: {missing_child}"
+
+    def test_regular_file_error_reports_permission_denied(self, tmp_path):
+        """A path under a non-searchable directory is EACCES, not 'not found'."""
+        if os.geteuid() == 0:
+            pytest.skip("root bypasses directory permissions")
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        child = locked / "child.mmd"
+        child.write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        locked.chmod(0o000)
+        try:
+            error = regular_file_error(child)
+        finally:
+            locked.chmod(0o755)
+        assert error is not None
+        assert error.startswith(f"cannot stat path: {child}:")
+        assert "Permission denied" in error
+
+    def test_regular_file_error_reports_a_symlink_loop(self, tmp_path):
+        """A symlink loop is ELOOP, not 'not found'."""
+        first = tmp_path / "loop-a.mmd"
+        second = tmp_path / "loop-b.mmd"
+        try:
+            os.symlink(second, first)
+            os.symlink(first, second)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlink loops unavailable: {exc}")
+        error = regular_file_error(first)
+        assert error is not None
+        assert error.startswith(f"cannot stat path: {first}:")
+        assert "Too many levels of symbolic links" in error
+
 
 class TestInputGuardsRejectDirectories:
     """Directory inputs must be rejected by every input guard (AC-2, AC-3).
@@ -489,6 +526,29 @@ class TestExtractMermaidBlocksFileErrors:
         with pytest.raises(RuntimeError) as excinfo:
             mermaid_discovery.extract_mermaid_blocks(str(md))
         assert str(md) in str(excinfo.value)
+
+
+class TestExtractMermaidBlocksRejectsNonRegularFiles:
+    """extract_mermaid_blocks must guard its input before opening it.
+
+    The function is public and re-exported, so a FIFO passed directly would
+    otherwise block on open() with no deadline.  The CLI is protected by
+    _discover_work_items, but the guard must live here too.
+    """
+
+    def test_rejects_a_fifo_input_without_blocking(self, tmp_path):
+        fifo = tmp_path / "pipe.md"
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("os.mkfifo is unavailable on this platform")
+        os.mkfifo(fifo)
+        with pytest.raises(RuntimeError, match="not a regular file"):
+            _call_with_deadline(mermaid_discovery.extract_mermaid_blocks, str(fifo))
+
+    def test_rejects_a_directory_input_without_blocking(self, tmp_path):
+        directory = tmp_path / "page.md"
+        directory.mkdir()
+        with pytest.raises(RuntimeError, match="not a regular file"):
+            mermaid_discovery.extract_mermaid_blocks(str(directory))
 
 
 class TestRunFileReadErrors:
@@ -943,9 +1003,17 @@ class TestExpandSnippetFileRead:
         result = mermaid_discovery._expand_snippet(block, tmp_path)
         assert result == snippet_content
 
-    def test_raises_runtime_error_when_snippet_target_missing(self, tmp_path):
-        """A missing target is not a regular file and must raise, not block."""
+    def test_raises_file_not_found_when_snippet_target_missing(self, tmp_path):
+        """A missing target reports ENOENT, not the misleading 'not a regular file'."""
         block = '--8<-- "azure/diagrams/missing.mmd"'
+        with pytest.raises(RuntimeError, match="file not found"):
+            mermaid_discovery._expand_snippet(block, tmp_path)
+
+    def test_raises_not_a_regular_file_for_a_directory_snippet_target(self, tmp_path):
+        """An existing non-regular target reports 'not a regular file'."""
+        target = tmp_path / "azure" / "diagrams" / "directory.mmd"
+        target.mkdir(parents=True)
+        block = '--8<-- "azure/diagrams/directory.mmd"'
         with pytest.raises(RuntimeError, match="not a regular file"):
             mermaid_discovery._expand_snippet(block, tmp_path)
 

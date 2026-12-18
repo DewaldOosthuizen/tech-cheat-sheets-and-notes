@@ -18,7 +18,7 @@ Standalone ``.mmd`` files are validated directly without any expansion step.
 import re
 from pathlib import Path
 
-from path_utils import is_regular_file
+from path_utils import is_regular_file, regular_file_error
 
 # Pattern for a PyMdown snippets directive inside a mermaid fence:
 #   --8<-- "path/to/file.mmd"
@@ -53,9 +53,9 @@ def _expand_snippet(block_src: str, base_dir: Path) -> str | None:
     *base_dir* must match the PyMdown Snippets ``base_path`` configured in
     mkdocs.yml (default: ``docs/``), NOT the Markdown file's parent directory.
 
-    Raises ``RuntimeError`` if the referenced file cannot be read or is not a
-    regular file (a directory, FIFO, socket or device would otherwise block or
-    raise a raw OSError on read).
+    Raises ``RuntimeError`` if the referenced file cannot be read, is missing,
+    or is not a regular file (a directory, FIFO, socket or device would
+    otherwise block or raise a raw OSError on read).
     """
     stripped = block_src.strip()
     m = _FENCE_SNIPPET_RE.match(stripped)
@@ -65,8 +65,9 @@ def _expand_snippet(block_src: str, base_dir: Path) -> str | None:
     abs_path = (base_dir / rel_path).resolve()
     if not abs_path.is_relative_to(base_dir.resolve()):
         raise RuntimeError(f"Snippet path escapes base directory: {abs_path}")
-    if not is_regular_file(abs_path):
-        raise RuntimeError(f"Snippet target is not a regular file: {abs_path}")
+    error = regular_file_error(abs_path)
+    if error is not None:
+        raise RuntimeError(error)
     try:
         return abs_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
@@ -136,7 +137,14 @@ def extract_mermaid_blocks(
     Using the Markdown file's parent directory would be wrong: snippet files
     live in ``docs/azure/files/<domain>/`` but diagram paths are authored relative to
     ``docs/`` so that ``azure/diagrams/…`` resolves to ``docs/azure/diagrams/…``.
+
+    The input itself must be a regular file: a directory, FIFO, socket or
+    device is rejected with a ``RuntimeError`` before it is opened, because
+    reading a FIFO would block indefinitely.
     """
+    error = regular_file_error(md_path)
+    if error is not None:
+        raise RuntimeError(error)
     try:
         with open(md_path, encoding="utf-8") as f:
             content = f.read()

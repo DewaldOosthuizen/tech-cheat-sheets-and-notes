@@ -106,6 +106,7 @@ class TestExistenceCheckInvariant:
         ("mermaid_validation", "_validate_mmd_file"),
         ("validate_mermaid", "_discover_work_items"),
         ("mermaid_discovery", "discover_files"),
+        ("mermaid_discovery", "extract_mermaid_blocks"),
     )
     # Every existence decision site routes through one of these shared
     # path_utils helpers: the predicate for pure checks, the guard that also
