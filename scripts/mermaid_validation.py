@@ -56,6 +56,7 @@ from path_utils import (
     check_regular_file,
     is_regular_file,
     read_regular_file,
+    resolve_regular_file_inside_repo,
 )
 
 _default_puppeteer_config = Path(tempfile.gettempdir()) / "puppeteer-config.json"
@@ -200,20 +201,18 @@ def _run_mmdc(diagram_src: str, timeout: int) -> tuple[bool, str]:
 
 
 def _validate_mmd_file(mmd_path: str, repo_root: Path) -> int:
-    """Validate a standalone .mmd file.  Returns 0 (pass) or 1 (fail)."""
-    path = Path(mmd_path)
-    try:
-        resolved = path.resolve()
-    except (OSError, RuntimeError, ValueError) as exc:
-        print(f"Error: cannot resolve {mmd_path}: {exc}", file=sys.stderr)
+    """Validate a standalone .mmd file.  Returns 0 (pass) or 1 (fail).
+
+    The file must be a regular file inside *repo_root*.  This uses the same
+    guard as the CLI path for .mmd arguments, so both entry points apply one
+    policy: a missing or non-regular path is reported accurately and a path
+    outside the repository root is rejected before it is read.
+    """
+    resolved, error = resolve_regular_file_inside_repo(mmd_path, repo_root)
+    if resolved is None:
+        print(f"Error: {error}", file=sys.stderr)
         return 1
-    if not (resolved == repo_root or resolved.is_relative_to(repo_root)):
-        print(f"Error: path outside repository root: {mmd_path}", file=sys.stderr)
-        return 1
-    # Read through one descriptor that fstat confirms is a regular file, so the
-    # existence check and the read cannot be separated by a path swap and a
-    # FIFO/socket/device is rejected without blocking.
-    content, status = read_regular_file(path)
+    content, status = read_regular_file(resolved)
     if content is None:
         print(f"Error: {status.detail}", file=sys.stderr)
         return 1

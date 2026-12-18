@@ -105,6 +105,7 @@ class TestExistenceCheckInvariant:
         ("mermaid_validation", "_run_mmdc"),
         ("mermaid_validation", "_validate_mmd_file"),
         ("validate_mermaid", "_discover_work_items"),
+        ("path_utils", "resolve_regular_file_inside_repo"),
         ("mermaid_discovery", "discover_files"),
         ("mermaid_discovery", "extract_mermaid_blocks"),
     )
@@ -112,7 +113,13 @@ class TestExistenceCheckInvariant:
     # path_utils helpers: the predicate for pure checks, the guard that also
     # produces the error message for input rejection.
     GUARD_HELPERS: ClassVar[frozenset[str]] = frozenset(
-        {"is_regular_file", "regular_file_error", "check_regular_file", "read_regular_file"}
+        {
+            "is_regular_file",
+            "regular_file_error",
+            "check_regular_file",
+            "read_regular_file",
+            "resolve_regular_file_inside_repo",
+        }
     )
     RAW_PREDICATES: ClassVar[frozenset[str]] = frozenset({"exists", "is_file", "is_dir"})
     OS_PATH_CALLS: ClassVar[frozenset[str]] = frozenset(

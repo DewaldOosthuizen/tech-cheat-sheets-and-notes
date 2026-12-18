@@ -126,6 +126,34 @@ def is_regular_file(path: str | Path) -> bool:
     return check_regular_file(path).reason is RegularFileReason.OK
 
 
+def resolve_regular_file_inside_repo(
+    path: str | Path, repo_root: Path
+) -> tuple[Path | None, str | None]:
+    """Resolve *path* and require it to be a regular file inside *repo_root*.
+
+    Returns ``(resolved_path, None)`` when the input is usable, otherwise
+    ``(None, reason)`` where *reason* is a ready-to-print error message.
+
+    The regular-file check runs before the containment check and neither step
+    opens the file, so a missing or non-regular input is reported accurately
+    (never as "outside the repository root") and a regular file outside the
+    repository root is rejected before its contents are read.  Both the CLI
+    and the standalone-file entry point use this helper so one policy applies
+    to every input path.
+    """
+    input_path = Path(path)
+    if not is_regular_file(input_path):
+        status = check_regular_file(input_path)
+        return None, status.detail
+    try:
+        resolved = input_path.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        return None, f"cannot resolve {path}: {exc}"
+    if not (resolved == repo_root or resolved.is_relative_to(repo_root)):
+        return None, f"path outside repository root: {path}"
+    return resolved, None
+
+
 def read_regular_file(
     path: str | Path, encoding: str = "utf-8"
 ) -> tuple[str | None, RegularFileStatus]:

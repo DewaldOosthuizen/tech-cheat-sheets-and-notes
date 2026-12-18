@@ -38,6 +38,19 @@ RELEASE_YML = REPO_ROOT / ".github" / "workflows" / "release.yml"
 _MISSING_CONFIG = Path(tempfile.gettempdir()) / f"puppeteer-config-missing-{uuid.uuid4().hex}.json"
 
 
+def _outside_repo_root_path(tmp_path: Path, suffix: str) -> Path:
+    """Return a path next to *tmp_path* that lies outside the repository root.
+
+    pytest's basetemp is normally outside the checkout; if a CI config moves
+    it inside, the case is skipped rather than silently testing the wrong
+    repository-root policy.
+    """
+    parent = tmp_path.parent
+    if parent == REPO_ROOT or parent.is_relative_to(REPO_ROOT):
+        pytest.skip("pytest basetemp is inside the repository root")
+    return parent / f"outside-{uuid.uuid4().hex}{suffix}"
+
+
 def _call_with_deadline(func, *args, deadline: float = 5.0, **kwargs):
     """Run *func* in a daemon thread with a wall-clock deadline.
 
@@ -151,6 +164,21 @@ class TestMainFileNotFound:
         captured = capsys.readouterr()
         assert "file not found" in captured.err
         assert str(missing) in captured.err
+
+    def test_run_reports_file_not_found_for_a_missing_path_outside_the_repo_root(
+        self, tmp_path, capsys
+    ):
+        """A nonexistent path outside the root is missing, not out-of-repo.
+
+        Regression: the containment check ran before the regular-file check,
+        so this was reported as "path outside repository root" instead of
+        "file not found".
+        """
+        missing = _outside_repo_root_path(tmp_path, ".md")
+        assert validate_mermaid.run([str(missing)]) == 1
+        captured = capsys.readouterr()
+        assert f"Error: file not found: {missing}" in captured.err
+        assert "outside repository root" not in captured.err
 
 
 class TestExtractMermaidBlocks:
@@ -1427,6 +1455,49 @@ class TestExpandSnippetsUnexpandable:
             mermaid_discovery.expand_snippets('--8<-- "bad.mmd"', tmp_path)
 
 
+class TestExpandSnippetsAnchoredScope:
+    """Expansion only substitutes top-level or whole-block directives.
+
+    Regression: a global, unanchored substitution replaced a directive embedded
+    in a mermaid block alongside other diagram text, splicing a second diagram
+    into the block being validated and silently altering what was checked.
+    """
+
+    def test_leaves_a_partial_directive_inside_a_mermaid_block_alone(self, tmp_path):
+        (tmp_path / "extra.mmd").write_text("graph LR\n  X --> Y\n", encoding="utf-8")
+        page = '```mermaid\ngraph TD\n  A --> B\n--8<-- "extra.mmd"\n```'
+        result = mermaid_discovery.expand_snippets(page, tmp_path)
+        assert "X --> Y" not in result
+        assert '--8<-- "extra.mmd"' in result
+
+    def test_expands_a_whole_block_directive_inside_a_mermaid_fence(self, tmp_path):
+        (tmp_path / "flow.mmd").write_text("graph LR\n  X --> Y\n", encoding="utf-8")
+        page = '```mermaid\n--8<-- "flow.mmd"\n```'
+        result = mermaid_discovery.expand_snippets(page, tmp_path)
+        assert "X --> Y" in result
+        assert "--8<--" not in result
+
+    def test_expands_a_top_level_directive_outside_fences(self, tmp_path):
+        (tmp_path / "extra.mmd").write_text("graph LR\n  X --> Y\n", encoding="utf-8")
+        page = 'Prose before.\n--8<-- "extra.mmd"\nProse after.\n'
+        result = mermaid_discovery.expand_snippets(page, tmp_path)
+        assert "X --> Y" in result
+        assert "--8<--" not in result
+
+    def test_extract_blocks_does_not_merge_a_partial_directive_into_a_diagram(self, tmp_path):
+        (tmp_path / "extra.mmd").write_text("graph LR\n  X --> Y\n", encoding="utf-8")
+        page = tmp_path / "page.md"
+        page.write_text(
+            '```mermaid\ngraph TD\n  A --> B\n--8<-- "extra.mmd"\n```\n',
+            encoding="utf-8",
+        )
+        blocks = mermaid_discovery.extract_mermaid_blocks(str(page), snippet_base=tmp_path)
+        assert len(blocks) == 1
+        assert "A --> B" in blocks[0]
+        assert "X --> Y" not in blocks[0]
+        assert '--8<-- "extra.mmd"' in blocks[0]
+
+
 class TestExpandSnippetNonRegular:
     """A FIFO or device snippet target must never block the expander (AC-3)."""
 
@@ -1954,6 +2025,51 @@ class TestRunWithMmdFile:
             result = validate_mermaid.run([str(mmd)])
         mock_validate.assert_called_once()
         assert result == 0
+
+
+class TestStandaloneMmdRepoRootPolicy:
+    """A standalone .mmd input follows the same repository-root policy as Markdown.
+
+    Regression: the .mmd branch skipped containment, so a valid diagram outside
+    the repository root was validated while the documented contract said any
+    file outside the root is a fatal error.  The CLI and
+    ``_validate_mmd_file`` now share one guard, so both reject it before
+    reading and both report a missing path as "file not found".
+    """
+
+    def test_run_returns_1_for_a_valid_mmd_outside_the_repo_root(self, tmp_path, capsys):
+        outside = _outside_repo_root_path(tmp_path, ".mmd")
+        outside.write_text("flowchart LR\n  A-->B\n", encoding="utf-8")
+        with patch("validate_mermaid.validate_block") as mock_validate:
+            assert validate_mermaid.run([str(outside)]) == 1
+        mock_validate.assert_not_called()
+        captured = capsys.readouterr()
+        assert "outside repository root" in captured.err
+        assert str(outside) in captured.err
+
+    def test_run_validates_a_mmd_inside_the_repo_root(self, tmp_path):
+        mmd = tmp_path / "flow.mmd"
+        mmd.write_text("flowchart LR\n  A-->B\n", encoding="utf-8")
+        with (
+            patch("validate_mermaid.validate_block", return_value=(True, "")) as mock_validate,
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+        ):
+            assert validate_mermaid.run([str(mmd)]) == 0
+        mock_validate.assert_called_once()
+
+    def test_validate_mmd_file_rejects_a_valid_file_outside_the_repo_root(self, tmp_path):
+        outside = _outside_repo_root_path(tmp_path, ".mmd")
+        outside.write_text("flowchart LR\n  A-->B\n", encoding="utf-8")
+        with patch("mermaid_validation.validate_block") as mock_validate:
+            assert mermaid_validation._validate_mmd_file(str(outside), tmp_path) == 1
+        mock_validate.assert_not_called()
+
+    def test_validate_mmd_file_reports_a_missing_outside_path_as_not_found(self, tmp_path, capsys):
+        missing = _outside_repo_root_path(tmp_path, ".mmd")
+        assert mermaid_validation._validate_mmd_file(str(missing), tmp_path) == 1
+        captured = capsys.readouterr()
+        assert f"Error: file not found: {missing}" in captured.err
+        assert "outside repository root" not in captured.err
 
 
 class TestMainEntryPoint:

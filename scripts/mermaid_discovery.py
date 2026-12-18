@@ -26,6 +26,11 @@ from path_utils import is_regular_file, read_regular_file
 #   --8<-- 'path/to/file.mmd'
 _FENCE_SNIPPET_RE = re.compile(r"""^--8<--\s+["']([^"']+)["']\s*$""")
 
+# A mermaid fence and its body.  Shared by extraction and by the snippet
+# expansion pass so both agree on what counts as a mermaid block; the body
+# group is replaced as a whole only when it is itself a single directive.
+_MERMAID_BLOCK_RE = re.compile(r"```mermaid\s*\r?\n(?P<content>.*?)```", re.DOTALL)
+
 
 def _repo_root() -> Path:
     """Return the repository root directory (parent of the scripts/ folder)."""
@@ -36,9 +41,12 @@ def _extract_from_text(text: str) -> list[str]:
     """Extract raw mermaid diagram sources from a Markdown string.
 
     This helper intentionally returns blocks unchanged: it performs no snippet
-    expansion.  ``extract_mermaid_blocks`` expands every ``--8<--`` directive in
-    the document up front (see :func:`expand_snippets`) and only then calls
-    this function, so the blocks it returns are already fully expanded.
+    expansion.  ``extract_mermaid_blocks`` expands snippets up front (see
+    :func:`expand_snippets`) and only then calls this function, so the blocks
+    it returns are already fully expanded.  Expansion is scoped: a directive
+    is substituted only when it is top-level (outside a mermaid fence) or the
+    entire body of a mermaid fence, never when it is embedded in a diagram
+    alongside other diagram text.
 
     ``_expand_snippet`` remains available as a single-block helper for callers
     that need to resolve one directive in isolation (it is re-exported from
@@ -50,8 +58,7 @@ def _extract_from_text(text: str) -> list[str]:
     The regex tolerates trailing whitespace on the opening fence line
     (e.g. ```mermaid   ) and Windows-style CRLF line endings.
     """
-    pattern = re.compile(r"```mermaid\s*\r?\n(.*?)```", re.DOTALL)
-    return pattern.findall(text)
+    return [match.group("content") for match in _MERMAID_BLOCK_RE.finditer(text)]
 
 
 def _resolve_snippet_path(base_dir: Path, rel_path: str) -> Path:
@@ -140,6 +147,17 @@ def expand_snippets(text: str, base: Path | None = None) -> str:
     more than _MAX_EXPAND_DEPTH nested includes raises a distinct depth error,
     while a diamond (the same file included twice by different branches) expands
     normally because each path is popped before its sibling branch is read.
+
+    Substitution is anchored to the places a directive can legally appear: a
+    directive is replaced when it is top-level (outside any fenced code block)
+    or when it is the entire body of a mermaid fence.  A directive embedded in
+    a mermaid fence alongside other diagram text is left untouched — splicing
+    another diagram into a diagram would silently alter the block being
+    validated, so such a block is validated as written and fails if it is not
+    valid Mermaid.  Non-mermaid fences are not treated specially: their
+    directives are prose-level includes and are expanded like any other
+    top-level text.
+
     A directive that cannot be expanded — missing target, non-regular target
     (a directory, FIFO, socket or device), path traversal, or an unresolvable
     path such as one containing an embedded null byte — raises ``RuntimeError``
@@ -150,28 +168,49 @@ def expand_snippets(text: str, base: Path | None = None) -> str:
         base = _repo_root() / "docs"
     stack: list[Path] = []
 
-    def _expand(content: str) -> str:
-        def _replace(match: re.Match) -> str:
-            abs_path = _resolve_snippet_path(base, match.group(1))
-            if abs_path in stack:
-                chain = " -> ".join(str(path) for path in [*stack, abs_path])
-                raise RuntimeError(
-                    f"Snippet expansion cycle detected: the includes form a loop ({chain})"
-                )
-            if len(stack) > _MAX_EXPAND_DEPTH:
-                raise RuntimeError(
-                    "Snippet expansion reached the maximum depth of "
-                    f"{_MAX_EXPAND_DEPTH} nested includes; the include chain is "
-                    "longer than the expansion limit "
-                    "(increase _MAX_EXPAND_DEPTH if it is legitimate)"
-                )
-            stack.append(abs_path)
-            try:
-                return _expand(_read_resolved_snippet(abs_path))
-            finally:
-                stack.pop()
+    def _replace(match: re.Match[str]) -> str:
+        abs_path = _resolve_snippet_path(base, match.group(1))
+        if abs_path in stack:
+            chain = " -> ".join(str(path) for path in [*stack, abs_path])
+            raise RuntimeError(
+                f"Snippet expansion cycle detected: the includes form a loop ({chain})"
+            )
+        if len(stack) > _MAX_EXPAND_DEPTH:
+            raise RuntimeError(
+                "Snippet expansion reached the maximum depth of "
+                f"{_MAX_EXPAND_DEPTH} nested includes; the include chain is "
+                "longer than the expansion limit "
+                "(increase _MAX_EXPAND_DEPTH if it is legitimate)"
+            )
+        stack.append(abs_path)
+        try:
+            return _expand(_read_resolved_snippet(abs_path))
+        finally:
+            stack.pop()
 
-        return _SNIPPET_RE.sub(_replace, content)
+    def _expand(content: str) -> str:
+        pieces: list[str] = []
+        cursor = 0
+        for block in _MERMAID_BLOCK_RE.finditer(content):
+            # Top-level text before the fence (including any other fences) is
+            # expanded in full.
+            pieces.append(_SNIPPET_RE.sub(_replace, content[cursor : block.start(0)]))
+            snippet = _FENCE_SNIPPET_RE.match(block.group("content").strip())
+            if snippet is None:
+                # The fence holds a diagram, not a snippet include: pass it
+                # through untouched so a directive inside the diagram cannot
+                # splice a second diagram into it.
+                pieces.append(block.group(0))
+            else:
+                # Replace only the body, keeping the fence itself intact.
+                pieces.append(
+                    content[block.start(0) : block.start("content")]
+                    + _replace(snippet)
+                    + content[block.end("content") : block.end(0)]
+                )
+            cursor = block.end(0)
+        pieces.append(_SNIPPET_RE.sub(_replace, content[cursor:]))
+        return "".join(pieces)
 
     return _expand(text)
 
@@ -221,10 +260,13 @@ def extract_mermaid_blocks(
     """Extract (and optionally expand) mermaid blocks from *md_path*.
 
     When *do_expand_snippets* is True (the default), the document is expanded in
-    a pre-pass before extraction, so every ``--8<-- "..."`` directive anywhere
-    in it — including top-level ones and those inside fences — is resolved
-    against the referenced ``.mmd`` file and the actual diagram source is
-    validated.  With ``do_expand_snippets`` False, directives are left intact
+    a pre-pass before extraction, so every directive that is either top-level
+    (outside a fenced code block) or the entire body of a mermaid fence is
+    resolved against the referenced ``.mmd`` file and the actual diagram source
+    is validated.  A directive embedded in a mermaid fence alongside other
+    diagram text is left intact: expanding it would splice another diagram into
+    the block being validated, silently altering what gets checked.  With
+    ``do_expand_snippets`` False, directives are left intact
     and returned as raw blocks.
 
     The file is opened once and the resulting descriptor is checked with
