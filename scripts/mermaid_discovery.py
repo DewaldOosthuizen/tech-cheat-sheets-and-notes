@@ -26,15 +26,99 @@ from path_utils import is_regular_file, read_regular_file
 #   --8<-- 'path/to/file.mmd'
 _FENCE_SNIPPET_RE = re.compile(r"""^--8<--\s+["']([^"']+)["']\s*$""")
 
-# A mermaid fence and its body.  Shared by extraction and by the snippet
-# expansion pass so both agree on what counts as a mermaid block; the body
-# group is replaced as a whole only when it is itself a single directive.
-_MERMAID_BLOCK_RE = re.compile(r"```mermaid\s*\r?\n(?P<content>.*?)```", re.DOTALL)
+# A fenced code block opener at column 0: at least three backticks, optional
+# trailing blanks, then the info string.  Only column-0 fences are code fences
+# here; an indented fence is indented code (a documentation example).
+_FENCE_OPEN_RE = re.compile(r"^(?P<fence>`{3,})[ \t]*(?P<info>[^\r\n]*)$")
+
+# A closing fence: the same character, at least as long as the opener, and
+# nothing but blanks after it.
+_FENCE_CLOSE_RE = re.compile(r"^(?P<fence>`{3,})[ \t]*$")
+
+# A PyMdown Snippets directive occupying a whole line at column 0.  Anchoring
+# the match to the line and to column 0 is what keeps documentation examples
+# (indented fences, or a directive nested inside another fenced block) from
+# being resolved as real includes; every real include in this repository is a
+# top-level line or the unindented body of a mermaid fence.
+_SNIPPET_RE = re.compile(
+    r"^--8<--[ \t]+[\"'](?P<path>[^\"']+)[\"'][ \t\r]*$",
+    re.MULTILINE,
+)
 
 
 def _repo_root() -> Path:
     """Return the repository root directory (parent of the scripts/ folder)."""
     return Path(__file__).parent.parent.resolve()
+
+
+def _line_spans(text: str) -> list[tuple[int, int]]:
+    """Return ``(start, end)`` offsets for every line in *text* (end exclusive)."""
+    spans: list[tuple[int, int]] = []
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        spans.append((offset, offset + len(line)))
+        offset += len(line)
+    return spans
+
+
+def _line_text(text: str, start: int, end: int) -> str:
+    """Return the line *text*``[start:end]`` without its line terminator."""
+    return text[start:end].rstrip("\r\n")
+
+
+def _fenced_blocks(text: str) -> list[tuple[int, int, str, int, int]]:
+    """Locate fenced code blocks that open at column 0.
+
+    Returns ``(start, end, info, body_start, body_end)`` tuples where *start*
+    and *end* cover the whole block (opening fence through closing fence),
+    *info* is the fence info string and *body_start*/*body_end* delimit the
+    block body.  A fence nested inside another fenced block is content, not a
+    block, so a ``mermaid`` sample shown inside a documentation fence is not
+    mistaken for a real diagram.
+    """
+    blocks: list[tuple[int, int, str, int, int]] = []
+    lines = _line_spans(text)
+    index = 0
+    while index < len(lines):
+        start, end = lines[index]
+        opening = _FENCE_OPEN_RE.match(_line_text(text, start, end))
+        if opening is None:
+            index += 1
+            continue
+        fence = opening.group("fence")
+        info = opening.group("info").strip()
+        index += 1
+        body_start = end
+        while index < len(lines):
+            close_start, close_end = lines[index]
+            closing = _FENCE_CLOSE_RE.match(_line_text(text, close_start, close_end))
+            if (
+                closing is not None
+                and closing.group("fence")[0] == fence[0]
+                and len(closing.group("fence")) >= len(fence)
+            ):
+                blocks.append((start, close_end, info, body_start, close_start))
+                index += 1
+                break
+            index += 1
+        else:
+            # An unterminated fence runs to the end of the document.
+            blocks.append((start, len(text), info, body_start, len(text)))
+            break
+    return blocks
+
+
+def _fence_body_snippet(body: str) -> re.Match[str] | None:
+    """Return the directive match when *body* is exactly one directive line.
+
+    The directive must start at column 0: an indented body is a diagram with
+    leading whitespace rather than an include.  Blank lines around the
+    directive are tolerated; any other content is not.
+    """
+    lines = [line for line in body.splitlines() if line.strip()]
+    if len(lines) != 1:
+        return None
+    return _SNIPPET_RE.fullmatch(lines[0])
 
 
 def _extract_from_text(text: str) -> list[str]:
@@ -44,9 +128,15 @@ def _extract_from_text(text: str) -> list[str]:
     expansion.  ``extract_mermaid_blocks`` expands snippets up front (see
     :func:`expand_snippets`) and only then calls this function, so the blocks
     it returns are already fully expanded.  Expansion is scoped: a directive
-    is substituted only when it is top-level (outside a mermaid fence) or the
-    entire body of a mermaid fence, never when it is embedded in a diagram
-    alongside other diagram text.
+    is substituted only when it is a whole column-0 line outside a fenced
+    block or the entire unindented body of a mermaid fence, never when it is
+    embedded in a diagram alongside other diagram text.
+
+    Only fences at column 0 count as code fences, and a fence nested inside
+    another fenced block is content rather than a block.  A documentation
+    example therefore cannot contribute a diagram: the indented sample in
+    AGENTS.md is not extracted, and the ```mermaid line inside the
+    ``text`` example in CONTRIBUTING.md is not extracted either.
 
     ``_expand_snippet`` remains available as a single-block helper for callers
     that need to resolve one directive in isolation (it is re-exported from
@@ -55,10 +145,14 @@ def _extract_from_text(text: str) -> list[str]:
     applies it — doing so would duplicate the pre-pass and re-run the
     regular-file guard on already-expanded content.
 
-    The regex tolerates trailing whitespace on the opening fence line
+    The scanner tolerates trailing whitespace on the opening fence line
     (e.g. ```mermaid   ) and Windows-style CRLF line endings.
     """
-    return [match.group("content") for match in _MERMAID_BLOCK_RE.finditer(text)]
+    return [
+        text[body_start:body_end]
+        for _start, _end, info, body_start, body_end in _fenced_blocks(text)
+        if info == "mermaid"
+    ]
 
 
 def _resolve_snippet_path(base_dir: Path, rel_path: str) -> Path:
@@ -127,7 +221,6 @@ def _expand_snippet(block_src: str, base_dir: Path) -> str | None:
     return _read_snippet(base_dir, m.group(1))
 
 
-_SNIPPET_RE = re.compile(r"""--8<--\s+["']([^"']+)["']""")
 _MAX_EXPAND_DEPTH = 10
 
 
@@ -149,14 +242,18 @@ def expand_snippets(text: str, base: Path | None = None) -> str:
     normally because each path is popped before its sibling branch is read.
 
     Substitution is anchored to the places a directive can legally appear: a
-    directive is replaced when it is top-level (outside any fenced code block)
-    or when it is the entire body of a mermaid fence.  A directive embedded in
-    a mermaid fence alongside other diagram text is left untouched — splicing
-    another diagram into a diagram would silently alter the block being
-    validated, so such a block is validated as written and fails if it is not
-    valid Mermaid.  Non-mermaid fences are not treated specially: their
-    directives are prose-level includes and are expanded like any other
-    top-level text.
+    directive is replaced only when it is a whole line at column 0 outside any
+    fenced code block, or when it is the entire unindented body of a mermaid
+    fence.  A directive embedded in a mermaid fence alongside other diagram
+    text is left untouched — splicing another diagram into a diagram would
+    silently alter the block being validated, so such a block is validated as
+    written and fails if it is not valid Mermaid.  Every fenced block is
+    opaque: a directive inside one is example content, not an include, so a
+    literal ``--8<-- "<section>/<slug>.mmd"`` sample nested in a ``text``
+    fence (as in CONTRIBUTING.md) or inside an indented fence (as in
+    AGENTS.md) is left as documentation instead of being resolved as a missing
+    file.  Only fences at column 0 are code fences; indented fences are
+    indented code and are left alone as well.
 
     A directive that cannot be expanded — missing target, non-regular target
     (a directory, FIFO, socket or device), path traversal, or an unresolvable
@@ -191,24 +288,28 @@ def expand_snippets(text: str, base: Path | None = None) -> str:
     def _expand(content: str) -> str:
         pieces: list[str] = []
         cursor = 0
-        for block in _MERMAID_BLOCK_RE.finditer(content):
-            # Top-level text before the fence (including any other fences) is
-            # expanded in full.
-            pieces.append(_SNIPPET_RE.sub(_replace, content[cursor : block.start(0)]))
-            snippet = _FENCE_SNIPPET_RE.match(block.group("content").strip())
-            if snippet is None:
-                # The fence holds a diagram, not a snippet include: pass it
-                # through untouched so a directive inside the diagram cannot
-                # splice a second diagram into it.
-                pieces.append(block.group(0))
+        for start, end, info, body_start, body_end in _fenced_blocks(content):
+            # Text outside any fenced block: only whole column-0 directive
+            # lines are substituted, so indented examples pass through.
+            pieces.append(_SNIPPET_RE.sub(_replace, content[cursor:start]))
+            if info != "mermaid":
+                # A fenced block is opaque: a directive inside it is example
+                # content, not an include.  This is what keeps a literal
+                # --8<-- sample nested in a ```text fence from being expanded.
+                pieces.append(content[start:end])
             else:
-                # Replace only the body, keeping the fence itself intact.
-                pieces.append(
-                    content[block.start(0) : block.start("content")]
-                    + _replace(snippet)
-                    + content[block.end("content") : block.end(0)]
-                )
-            cursor = block.end(0)
+                snippet = _fence_body_snippet(content[body_start:body_end])
+                if snippet is None:
+                    # The fence holds a diagram, not a snippet include: pass
+                    # it through untouched so a directive inside the diagram
+                    # cannot splice a second diagram into it.
+                    pieces.append(content[start:end])
+                else:
+                    # Replace only the body, keeping the fence itself intact.
+                    pieces.append(
+                        content[start:body_start] + _replace(snippet) + content[body_end:end]
+                    )
+            cursor = end
         pieces.append(_SNIPPET_RE.sub(_replace, content[cursor:]))
         return "".join(pieces)
 
