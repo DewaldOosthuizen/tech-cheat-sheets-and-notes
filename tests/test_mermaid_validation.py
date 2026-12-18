@@ -25,6 +25,7 @@ from path_utils import (
     RegularFileStatus,
     check_regular_file,
     is_regular_file,
+    read_regular_file,
     regular_file_error,
 )
 
@@ -282,6 +283,35 @@ class TestPathUtils:
         except (OSError, NotImplementedError) as exc:
             pytest.skip(f"symlinks unavailable: {exc}")
         assert is_regular_file(link) is False
+
+    def test_read_regular_file_returns_the_text(self, tmp_path):
+        regular = tmp_path / "diagram.mmd"
+        regular.write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        content, status = read_regular_file(regular)
+        assert content == "graph TD\n  A --> B\n"
+        assert status.reason is RegularFileReason.OK
+
+    def test_read_regular_file_rejects_a_fifo_without_blocking(self, tmp_path):
+        fifo = tmp_path / "pipe.mmd"
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("os.mkfifo is unavailable on this platform")
+        os.mkfifo(fifo)
+        content, status = _call_with_deadline(read_regular_file, fifo)
+        assert content is None
+        assert status.reason is RegularFileReason.NOT_REGULAR
+        assert "not a regular file" in status.detail
+
+    def test_read_regular_file_rejects_a_directory(self, tmp_path):
+        directory = tmp_path / "diagram.mmd"
+        directory.mkdir()
+        content, status = read_regular_file(directory)
+        assert content is None
+        assert status.reason is RegularFileReason.NOT_REGULAR
+
+    def test_read_regular_file_reports_a_missing_path(self, tmp_path):
+        content, status = read_regular_file(tmp_path / "missing.mmd")
+        assert content is None
+        assert status.reason is RegularFileReason.NOT_FOUND
 
     def test_returns_false_for_a_path_with_an_embedded_null_byte(self, tmp_path):
         """A null byte makes stat raise ValueError; the helper must not propagate it."""
@@ -1227,13 +1257,36 @@ class TestExpandSnippetsUnexpandable:
     def test_cyclic_include_raises_instead_of_hanging(self, tmp_path):
         (tmp_path / "a.md").write_text('--8<-- "b.md"', encoding="utf-8")
         (tmp_path / "b.md").write_text('--8<-- "a.md"', encoding="utf-8")
-        with pytest.raises(RuntimeError, match="did not stabilise"):
+        with pytest.raises(RuntimeError, match="cycle detected"):
             mermaid_discovery.expand_snippets('--8<-- "a.md"', tmp_path)
+
+    def test_direct_self_cycle_raises(self, tmp_path):
+        (tmp_path / "self.md").write_text('--8<-- "self.md"', encoding="utf-8")
+        with pytest.raises(RuntimeError, match="cycle detected"):
+            mermaid_discovery.expand_snippets('--8<-- "self.md"', tmp_path)
+
+    def test_chain_at_the_limit_expands(self, tmp_path):
+        """n0 -> ... -> n9 (leaf) needs exactly _MAX_EXPAND_DEPTH passes."""
+        for index in range(9):
+            (tmp_path / f"n{index}.md").write_text(f'--8<-- "n{index + 1}.md"', encoding="utf-8")
+        (tmp_path / "n9.md").write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        result = mermaid_discovery.expand_snippets('--8<-- "n0.md"', tmp_path)
+        assert "A --> B" in result
+
+    def test_chain_longer_than_limit_raises_depth_error_not_cycle(self, tmp_path):
+        """A legitimate chain beyond the pass limit gets a distinct depth error."""
+        # The finding's repro: n0 -> ... -> n10 (leaf), 11 passes with no
+        # repeated text, so this must not be reported as a cycle.
+        for index in range(10):
+            (tmp_path / f"n{index}.md").write_text(f'--8<-- "n{index + 1}.md"', encoding="utf-8")
+        (tmp_path / "n10.md").write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        with pytest.raises(RuntimeError, match="maximum depth"):
+            mermaid_discovery.expand_snippets('--8<-- "n0.md"', tmp_path)
 
     def test_undecodable_snippet_raises(self, tmp_path):
         bad = tmp_path / "bad.mmd"
         bad.write_bytes(b"\xff\xfe invalid utf-8")
-        with pytest.raises(RuntimeError, match="Cannot read snippet file"):
+        with pytest.raises(RuntimeError, match="cannot decode"):
             mermaid_discovery.expand_snippets('--8<-- "bad.mmd"', tmp_path)
 
 

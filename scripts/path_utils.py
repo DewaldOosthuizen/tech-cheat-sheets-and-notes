@@ -45,6 +45,27 @@ class RegularFileStatus:
     detail: str | None
 
 
+def _status_from_error(path: str | Path, exc: OSError | ValueError) -> RegularFileStatus:
+    """Map a stat/open failure to a :class:`RegularFileStatus`.
+
+    ``ValueError`` is an embedded null byte (a programming error, not a
+    filesystem condition); ENOENT/ENOTDIR mean the path does not exist; ENXIO
+    from ``os.open`` is how a socket path surfaces and EISDIR is how opening a
+    directory can surface, and neither can be a regular file.  Everything else
+    (EACCES, ELOOP, I/O errors) is ``UNSTATABLE`` rather than "missing".
+    """
+    if isinstance(exc, ValueError):
+        detail = f"cannot stat path: {path}: {exc}"
+        return RegularFileStatus(path, RegularFileReason.UNSTATABLE, detail)
+    if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+        detail = f"file not found: {path}"
+        return RegularFileStatus(path, RegularFileReason.NOT_FOUND, detail)
+    if exc.errno in (errno.ENXIO, errno.EISDIR):
+        return RegularFileStatus(path, RegularFileReason.NOT_REGULAR, f"not a regular file: {path}")
+    detail = f"cannot stat path: {path}: {exc.strerror}"
+    return RegularFileStatus(path, RegularFileReason.UNSTATABLE, detail)
+
+
 def _stat(path: str | Path) -> os.stat_result | OSError | ValueError:
     """Stat *path*, returning the result or the exception that prevented it.
 
@@ -70,14 +91,7 @@ def check_regular_file(path: str | Path) -> RegularFileStatus:
     """
     result = _stat(path)
     if isinstance(result, (OSError, ValueError)):
-        if isinstance(result, ValueError):
-            detail = f"cannot stat path: {path}: {result}"
-            return RegularFileStatus(path, RegularFileReason.UNSTATABLE, detail)
-        if result.errno in (errno.ENOENT, errno.ENOTDIR):
-            detail = f"file not found: {path}"
-            return RegularFileStatus(path, RegularFileReason.NOT_FOUND, detail)
-        detail = f"cannot stat path: {path}: {result.strerror}"
-        return RegularFileStatus(path, RegularFileReason.UNSTATABLE, detail)
+        return _status_from_error(path, result)
     if stat.S_ISREG(result.st_mode):
         return RegularFileStatus(path, RegularFileReason.OK, None)
     return RegularFileStatus(path, RegularFileReason.NOT_REGULAR, f"not a regular file: {path}")
@@ -110,3 +124,48 @@ def is_regular_file(path: str | Path) -> bool:
     input is a validation error, not a crash.
     """
     return check_regular_file(path).reason is RegularFileReason.OK
+
+
+def read_regular_file(
+    path: str | Path, encoding: str = "utf-8"
+) -> tuple[str | None, RegularFileStatus]:
+    """Open *path* once and read it as text only if the descriptor is regular.
+
+    The path is checked by :func:`os.open` plus :func:`os.fstat` on the
+    resulting descriptor instead of ``stat``-then-``open``, so the answer
+    describes the object that was actually read: replacing the path between a
+    check and the open cannot swap in a FIFO, socket or device.  ``O_NONBLOCK``
+    keeps ``os.open`` from blocking on a FIFO before the descriptor is known to
+    be non-regular; the descriptor is only read when fstat reports a regular
+    file, so the flag has no effect on that read.
+
+    Returns ``(text, status)`` where ``status.reason`` is ``OK`` exactly when
+    *text* is not None; otherwise *text* is None and *status* explains why the
+    path could not be read as a regular file (missing, not regular, or
+    unstat-able/unreadable).
+    """
+    fd: int | None = None
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, RegularFileStatus(
+                path, RegularFileReason.NOT_REGULAR, f"not a regular file: {path}"
+            )
+        try:
+            with os.fdopen(fd, "r", encoding=encoding, closefd=True) as handle:
+                fd = None  # fdopen owns the descriptor now
+                text = handle.read()
+        except UnicodeDecodeError as exc:
+            return None, RegularFileStatus(
+                path, RegularFileReason.UNSTATABLE, f"cannot decode {path}: {exc}"
+            )
+        except OSError as exc:
+            return None, RegularFileStatus(
+                path, RegularFileReason.UNSTATABLE, f"cannot read {path}: {exc}"
+            )
+        return text, RegularFileStatus(path, RegularFileReason.OK, None)
+    except (OSError, ValueError) as exc:
+        return None, _status_from_error(path, exc)
+    finally:
+        if fd is not None:
+            os.close(fd)

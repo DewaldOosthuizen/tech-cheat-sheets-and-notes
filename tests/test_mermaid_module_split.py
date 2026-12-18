@@ -112,17 +112,12 @@ class TestExistenceCheckInvariant:
     # path_utils helpers: the predicate for pure checks, the guard that also
     # produces the error message for input rejection.
     GUARD_HELPERS: ClassVar[frozenset[str]] = frozenset(
-        {"is_regular_file", "regular_file_error", "check_regular_file"}
+        {"is_regular_file", "regular_file_error", "check_regular_file", "read_regular_file"}
     )
     RAW_PREDICATES: ClassVar[frozenset[str]] = frozenset({"exists", "is_file", "is_dir"})
     OS_PATH_CALLS: ClassVar[frozenset[str]] = frozenset(
         {"os.path.exists", "os.path.isfile", "os.path.isdir"}
     )
-    # Every existence decision site routes through one of these shared
-    # path_utils helpers: the predicate for pure checks, the guard that also
-    # produces the error message for input rejection.  No raw pathlib predicate
-    # (including PUPPETEER_CONFIG.exists()) is permitted anywhere.
-    ALLOWED_RAW_CALLS: ClassVar[dict[str, set[str]]] = {}
 
     @staticmethod
     def _dotted_name(node):
@@ -171,15 +166,12 @@ class TestExistenceCheckInvariant:
     def test_guarded_functions_do_not_use_raw_path_predicates(self):
         for module_name, function_name in self.GUARDED_FUNCTIONS:
             func = self._function(module_name, function_name)
-            allowed = self.ALLOWED_RAW_CALLS.get(function_name, set())
             for node in ast.walk(func):
                 if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
                     continue
-                if node.func.attr not in self.RAW_PREDICATES:
-                    continue
-                dotted = self._dotted_name(node.func)
-                assert dotted in allowed, (
-                    f"{module_name}.{function_name}:{node.lineno} must not call {dotted}()"
+                assert node.func.attr not in self.RAW_PREDICATES, (
+                    f"{module_name}.{function_name}:{node.lineno} must not call "
+                    f"{self._dotted_name(node.func)}()"
                 )
 
 

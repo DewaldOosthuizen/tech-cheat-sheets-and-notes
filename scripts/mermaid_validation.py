@@ -71,6 +71,41 @@ MIN_VALID_SVG_SIZE_BYTES = 100
 
 
 def validate_block(index, diagram_src, timeout: int | None = None):
+    """Validate one Mermaid source by rendering it with mmdc.
+
+    Parameters
+    ----------
+    index:
+        1-based index of the diagram within its source file, used by callers
+        for logging; this function does not log it.
+    diagram_src:
+        The Mermaid source to render.
+    timeout:
+        Per-attempt wall-clock limit in seconds.  Defaults to
+        ``MMDC_TIMEOUT_SECONDS`` (60 when unset).
+
+    Returns
+    -------
+    (ok, message):
+        ``(True, "")`` when mmdc produced a valid SVG.  On failure
+        ``(False, message)`` where *message* is mmdc's stderr/stdout, a timeout
+        description, or a deterministic misconfiguration message.
+
+    Retries
+    -------
+    Transient failures (non-zero exit, timeout, degenerate/empty SVG) are
+    retried up to ``MMDC_RETRY_COUNT`` extra times (default 1) after
+    ``MMDC_RETRY_DELAY_SECONDS`` (default 2).  A missing ``mmdc`` binary
+    (``FileNotFoundError``) is permanent and is not retried.
+
+    Fail fast
+    ---------
+    If ``PUPPETEER_CONFIG`` exists but is not a regular file (directory, FIFO,
+    socket or device), this returns ``(False, ...)`` immediately without
+    spawning mmdc.  A missing config, or one that cannot be stat'ed, is not a
+    failure: mmdc runs without the config (a warning is emitted for stat
+    failures).
+    """
     if timeout is None:
         timeout = int(os.environ.get("MMDC_TIMEOUT_SECONDS", "60"))
     retry_count = int(os.environ.get("MMDC_RETRY_COUNT", "1"))

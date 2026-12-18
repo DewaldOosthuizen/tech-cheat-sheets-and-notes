@@ -18,7 +18,7 @@ Standalone ``.mmd`` files are validated directly without any expansion step.
 import re
 from pathlib import Path
 
-from path_utils import is_regular_file, regular_file_error
+from path_utils import is_regular_file, read_regular_file
 
 # Pattern for a PyMdown snippets directive inside a mermaid fence:
 #   --8<-- "path/to/file.mmd"
@@ -77,20 +77,19 @@ def _read_snippet(base_dir: Path, rel_path: str) -> str:
     """Read and return the content of the snippet referenced by *rel_path*.
 
     Resolves the path against *base_dir*, enforces that it stays inside
-    *base_dir*, and requires it to be a regular file before opening it, so a
-    directory, FIFO, socket or device can never block or raise a raw OSError.
-    Both snippet expansion paths (the substitution loop in
-    :func:`expand_snippets` and :func:`_expand_snippet`) go through here, so
-    the regular-file guard cannot drift between them.
+    *base_dir*, then opens the file once and validates the resulting descriptor
+    with ``fstat`` before reading it, so a directory, FIFO, socket or device
+    can never block or raise a raw OSError and the check cannot be bypassed by
+    replacing the path between the check and the open.  Both snippet expansion
+    paths (the substitution loop in :func:`expand_snippets` and
+    :func:`_expand_snippet`) go through here, so the regular-file guard cannot
+    drift between them.
     """
     abs_path = _resolve_snippet_path(base_dir, rel_path)
-    error = regular_file_error(abs_path)
-    if error is not None:
-        raise RuntimeError(error)
-    try:
-        return abs_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise RuntimeError(f"Cannot read snippet file {abs_path}: {exc}") from exc
+    content, status = read_regular_file(abs_path)
+    if content is None:
+        raise RuntimeError(status.detail)
+    return content
 
 
 def _expand_snippet(block_src: str, base_dir: Path) -> str | None:
@@ -123,13 +122,16 @@ def expand_snippets(text: str, base: Path | None = None) -> str:
     defaults to ``<repo>/docs/`` so callers that omit *base* (e.g. test
     code importing via conftest) still work.
 
-    Expansion is applied recursively until the text stabilises or
-    _MAX_EXPAND_DEPTH passes are exhausted.  A directive that cannot be
-    expanded — missing target, non-regular target (a directory, FIFO, socket
-    or device), path traversal, or an unresolvable path such as one containing
-    an embedded null byte — raises ``RuntimeError`` instead of being left
-    unexpanded: silently skipping it would let validation pass without
-    checking the referenced diagram.
+    Expansion is applied recursively until no directive remains or
+    _MAX_EXPAND_DEPTH passes have been made.  A directive that expands to text
+    already seen means the includes form a cycle and raises ``RuntimeError``;
+    exhausting the pass limit without a repeat means the chain is simply deeper
+    than the limit and raises a distinct ``RuntimeError`` naming that limit.
+    A directive that cannot be expanded — missing target, non-regular target
+    (a directory, FIFO, socket or device), path traversal, or an unresolvable
+    path such as one containing an embedded null byte — raises ``RuntimeError``
+    instead of being left unexpanded: silently skipping it would let validation
+    pass without checking the referenced diagram.
     """
     if base is None:
         base = _repo_root() / "docs"
@@ -137,20 +139,29 @@ def expand_snippets(text: str, base: Path | None = None) -> str:
     def _replace(m: re.Match) -> str:
         return _read_snippet(base, m.group(1))
 
+    # Track every text produced so a repeat is unambiguous: a cycle returns to
+    # text already seen, whereas a chain that merely needs more passes than the
+    # limit has no repeat and gets its own error.
+    seen = {text}
     for _ in range(_MAX_EXPAND_DEPTH):
         expanded = _SNIPPET_RE.sub(_replace, text)
-        if expanded == text:
-            break
+        if _SNIPPET_RE.search(expanded) is None:
+            # Fully expanded (or there was nothing to expand).
+            return expanded
+        if expanded in seen:
+            raise RuntimeError(
+                "Snippet expansion cycle detected: a directive expanded to text "
+                "already seen, so the includes cannot terminate"
+            )
+        seen.add(expanded)
         text = expanded
 
-    # _replace always raises for an unexpandable directive, so a surviving
-    # directive here means expansion never stabilised (e.g. a cyclic include).
-    if _SNIPPET_RE.search(text):
-        raise RuntimeError(
-            "Snippet expansion did not stabilise; a directive could not be "
-            f"expanded after {_MAX_EXPAND_DEPTH} passes"
-        )
-    return text
+    raise RuntimeError(
+        "Snippet expansion reached the maximum depth of "
+        f"{_MAX_EXPAND_DEPTH} passes without stabilising; the include chain is "
+        "longer than the expansion limit (increase _MAX_EXPAND_DEPTH if it is "
+        "legitimate)"
+    )
 
 
 def extract_mermaid_blocks(
@@ -185,18 +196,13 @@ def extract_mermaid_blocks(
     live in ``docs/azure/files/<domain>/`` but diagram paths are authored relative to
     ``docs/`` so that ``azure/diagrams/…`` resolves to ``docs/azure/diagrams/…``.
 
-    The input itself must be a regular file: a directory, FIFO, socket or
-    device is rejected with a ``RuntimeError`` before it is opened, because
-    reading a FIFO would block indefinitely.
+    The input is opened once and the resulting descriptor is checked with
+    ``fstat``, so a directory, FIFO, socket or device is rejected with a
+    ``RuntimeError`` without being read and without blocking on a FIFO.
     """
-    error = regular_file_error(md_path)
-    if error is not None:
-        raise RuntimeError(error)
-    try:
-        with open(md_path, encoding="utf-8") as f:
-            content = f.read()
-    except (OSError, UnicodeDecodeError) as exc:
-        raise RuntimeError(f"Cannot read {md_path}: {exc}") from exc
+    content, status = read_regular_file(md_path)
+    if content is None:
+        raise RuntimeError(status.detail)
 
     if snippet_base is None:
         snippet_base = _repo_root() / "docs"
