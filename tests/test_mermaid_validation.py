@@ -9,9 +9,11 @@ mmdc output cleanup and degenerate-SVG messages in ``mermaid_validation.py``.
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import threading
 import uuid
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
@@ -36,6 +38,40 @@ RELEASE_YML = REPO_ROOT / ".github" / "workflows" / "release.yml"
 # config as absent now point the module global at a real missing path so the
 # shared regular-file guard runs instead of a stubbed .exists() return value.
 _MISSING_CONFIG = Path(tempfile.gettempdir()) / f"puppeteer-config-missing-{uuid.uuid4().hex}.json"
+
+# A valid SVG is above MIN_VALID_SVG_SIZE_BYTES (100) but not so large that
+# assertions on its size become brittle.
+SVG_BYTES = b"<svg>" + b"x" * 200 + b"</svg>"
+
+
+def _write_svg_and_succeed(
+    cmd,
+    artefacts: list[Path] | None = None,
+    *,
+    symlink_name: str | None = None,
+    **_kwargs: object,
+) -> subprocess.CompletedProcess:
+    """Successful ``mmdc`` stub: write a valid SVG at the generated output path.
+
+    The output path is derived from the ``--input`` argument, so the helper
+    works no matter where the caller places its temporary files.  With
+    ``artefacts`` the generated paths are recorded so the caller can assert
+    cleanup; with ``symlink_name`` the output path becomes a symlink to a file
+    of that name instead of a regular file.  Extra keyword arguments (the
+    ``subprocess.run`` options) are accepted and ignored.
+    """
+    out_path = Path(cmd[cmd.index("--input") + 1]).with_suffix(".svg")
+    if symlink_name is None:
+        out_path.write_bytes(SVG_BYTES)
+        if artefacts is not None:
+            artefacts.append(out_path)
+    else:
+        target = out_path.with_name(symlink_name)
+        target.write_bytes(SVG_BYTES)
+        out_path.symlink_to(target)
+        if artefacts is not None:
+            artefacts.extend([out_path, target])
+    return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
 
 def _outside_repo_root_path(tmp_path: Path, suffix: str) -> Path:
@@ -784,18 +820,8 @@ class TestValidateBlockPuppeteerConfig:
     """Tests for puppeteer config branch in validate_block()."""
 
     def test_validate_block_appends_puppeteer_config_when_present(self, tmp_path):
-        import subprocess
-
         config = tmp_path / "puppeteer-config.json"
         config.write_text("{}", encoding="utf-8")
-
-        def _write_svg_and_succeed(cmd, **kwargs):
-            input_flag = cmd.index("--input")
-            from pathlib import Path as _Path
-
-            out_file = _Path(cmd[input_flag + 1]).with_suffix(".svg")
-            out_file.write_bytes(b"<svg>" + b"x" * 200 + b"</svg>")
-            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
             patch("mermaid_validation.PUPPETEER_CONFIG", config),
@@ -811,16 +837,6 @@ class TestValidateBlockPuppeteerConfig:
         assert call_args[call_args.index("--puppeteerConfigFile") + 1] == str(config)
 
     def test_validate_block_returns_true_on_success(self):
-        import subprocess
-
-        def _write_svg_and_succeed(cmd, **kwargs):
-            input_flag = cmd.index("--input")
-            from pathlib import Path as _Path
-
-            out_file = _Path(cmd[input_flag + 1]).with_suffix(".svg")
-            out_file.write_bytes(b"<svg>" + b"x" * 200 + b"</svg>")
-            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
-
         with (
             patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch(
@@ -1059,6 +1075,39 @@ class TestParseArgs:
         assert exc_info.value.code == 0
         assert capsys.readouterr().out == "docs/a.md\n"
         mock_which.assert_not_called()
+
+    def test_main_has_a_docstring(self):
+        """The public entry point documents its modes and exit codes."""
+        assert validate_mermaid.main.__doc__
+
+    @pytest.mark.parametrize("value", ["0", "-1", "-5"])
+    def test_parse_args_rejects_non_positive_max_workers(self, value, capsys):
+        """A non-positive worker count is a usage error, not a crashed thread pool."""
+        argv = ["validate_mermaid.py", "--max-workers", value]
+        with patch("validate_mermaid.sys.argv", argv), pytest.raises(SystemExit) as exc_info:
+            validate_mermaid.parse_args()
+        assert exc_info.value.code == 2
+        assert "positive integer" in capsys.readouterr().err
+
+    def test_parse_args_accepts_a_positive_max_workers(self):
+        argv = ["validate_mermaid.py", "--max-workers", "8"]
+        with patch("validate_mermaid.sys.argv", argv):
+            args = validate_mermaid.parse_args()
+        assert args.max_workers == 8
+
+    @pytest.mark.parametrize("value", ["abc", ""])
+    def test_parse_args_rejects_a_non_integer_max_workers(self, value, capsys):
+        """A non-integer is also a usage error (exit 2), not a pool crash."""
+        argv = ["validate_mermaid.py", "--max-workers", value]
+        with patch("validate_mermaid.sys.argv", argv), pytest.raises(SystemExit) as exc_info:
+            validate_mermaid.parse_args()
+        assert exc_info.value.code == 2
+        assert "expected an integer" in capsys.readouterr().err
+
+    def test_run_rejects_a_non_positive_worker_limit(self):
+        """run() refuses the same value instead of a ValueError from the pool."""
+        with pytest.raises(ValueError, match="must be greater than 0"):
+            validate_mermaid.run(["docs/azure/files/networking/networking.md"], worker_limit=0)
 
 
 class TestMainHappyPath:
@@ -1316,15 +1365,7 @@ class TestRunMmdcOutputDirectory:
 
     def test_regular_svg_output_is_removed_after_success(self):
         """A regular SVG output is still cleaned up after a successful run."""
-        import subprocess
-
         artefacts: list[Path] = []
-
-        def _write_svg_and_succeed(cmd, **kwargs):
-            out_path = self._derive_out_path(cmd)
-            out_path.write_bytes(b"<svg>" + b"x" * 200 + b"</svg>")
-            artefacts.append(out_path)
-            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         ok = None
         message = None
@@ -1333,7 +1374,7 @@ class TestRunMmdcOutputDirectory:
                 patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
                 patch(
                     "mermaid_validation.subprocess.run",
-                    side_effect=_write_svg_and_succeed,
+                    side_effect=partial(_write_svg_and_succeed, artefacts=artefacts),
                 ),
             ):
                 ok, message = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
@@ -1346,18 +1387,7 @@ class TestRunMmdcOutputDirectory:
 
     def test_symlink_to_regular_file_output_is_removed_after_success(self):
         """Cleanup still removes a symlink that points at a regular file."""
-        import subprocess
-
         artefacts: list[Path] = []
-
-        def _write_svg_and_succeed(cmd, **kwargs):
-            out_path = self._derive_out_path(cmd)
-            target = out_path.with_name("output-real.svg")
-            target.write_bytes(b"<svg>" + b"x" * 200 + b"</svg>")
-            out_path.symlink_to(target)
-            out_path.write_bytes(b"<svg>" + b"x" * 200 + b"</svg>")
-            artefacts.extend([out_path, target])
-            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         ok = None
         try:
@@ -1365,7 +1395,11 @@ class TestRunMmdcOutputDirectory:
                 patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
                 patch(
                     "mermaid_validation.subprocess.run",
-                    side_effect=_write_svg_and_succeed,
+                    side_effect=partial(
+                        _write_svg_and_succeed,
+                        artefacts=artefacts,
+                        symlink_name="output-real.svg",
+                    ),
                 ),
             ):
                 ok, _ = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
@@ -1376,6 +1410,28 @@ class TestRunMmdcOutputDirectory:
         finally:
             for path in artefacts:
                 path.unlink(missing_ok=True)
+
+
+class TestStandaloneMmdRendering:
+    """The parallel renderer and the serial entry point share one implementation."""
+
+    @pytest.mark.parametrize(
+        ("ok", "stderr"), [(True, ""), (False, "render error")], ids=["pass", "fail"]
+    )
+    def test_render_mmd_result_matches_validate_mmd_file_output(self, tmp_path, capsys, ok, stderr):
+        """Both .mmd paths print identical lines and return the same exit code."""
+        mmd = tmp_path / "flow.mmd"
+        mmd.write_text("flowchart LR\n  A-->B\n", encoding="utf-8")
+
+        with patch("mermaid_validation.validate_block", return_value=(ok, stderr)):
+            serial_exit = mermaid_validation._validate_mmd_file(str(mmd), tmp_path)
+        serial_output = capsys.readouterr().out
+        capsys.readouterr()
+
+        parallel_exit = mermaid_validation._render_mmd_result(str(mmd), ok, stderr)
+
+        assert parallel_exit == serial_exit
+        assert capsys.readouterr().out == serial_output
 
 
 _REAL_MD = "docs/azure/files/networking/networking.md"
@@ -2577,6 +2633,26 @@ class TestRunContinuesAfterUnusableInput:
         assert result == 1
         assert "Diagram 1: PASS" in captured.out
         assert f"Error: not a regular file: {bad_dir}" in captured.err
+
+    def test_broken_snippet_error_names_the_markdown_file(self, tmp_path, capsys):
+        """The expansion error summary names the document, not just the snippet."""
+        broken = tmp_path / "broken.md"
+        broken.write_text(
+            '```mermaid\ngraph TD\n  A --> B\n```\n--8<-- "missing/diagram.mmd"\n',
+            encoding="utf-8",
+        )
+
+        with (
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+            patch("validate_mermaid.validate_block", return_value=(True, "")),
+        ):
+            assert validate_mermaid.run([str(broken)]) == 1
+
+        captured = capsys.readouterr()
+        # The summary must point at the document to fix, not only at the
+        # snippet inside it (one error line, prefixed with the source path).
+        assert f"Error: {broken}:" in captured.err
+        assert "missing/diagram.mmd" in captured.err
 
     def test_broken_snippet_include_does_not_block_other_files(self, tmp_path, capsys):
         """A document whose snippet include is missing is skipped, not fatal."""

@@ -207,7 +207,7 @@ The pool size is controlled by:
 || Variable / flag | Default | Purpose |
 ||-----------------|---------|---------|
 || `MERMYDRID_MAX_WORKERS` env var | `4` | Maximum number of concurrent mmdc subprocesses. Set to a higher value on developer machines with many CPU cores, or lower on slow CI runners to avoid OOM. Must be a positive integer; non-integer and values below 1 fall back to the default. |
-|| `--max-workers` CLI flag | `None` | Overrides `MERMYDRID_MAX_WORKERS` for one invocation. |
+|| `--max-workers` CLI flag | `None` | Overrides `MERMYDRID_MAX_WORKERS` for one invocation. Must be a positive integer; a non-positive or non-integer value is rejected with exit code 2. |
 
 Validation is performed in three phases — discover/normalise into a flat ordered
 work list, validate every work item concurrently with a bounded thread pool, and

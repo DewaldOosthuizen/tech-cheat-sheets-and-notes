@@ -29,6 +29,7 @@ from mermaid_discovery import (
 from mermaid_validation import (
     MIN_VALID_SVG_SIZE_BYTES,
     PUPPETEER_CONFIG,
+    _render_mmd_result,
     _run_mmdc,
     _validate_mmd_file,
     validate_block,
@@ -57,6 +58,22 @@ __all__ = [
 ]
 
 
+def _positive_int(value: str) -> int:
+    """Parse an integer argument that must be greater than zero.
+
+    Used by ``--max-workers``: a non-positive value is a caller error and is
+    rejected by argparse with exit code 2, instead of reaching
+    ``ThreadPoolExecutor`` and failing with an unhandled ``ValueError``.
+    """
+    try:
+        parsed = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected an integer, got {value!r}") from None
+    if parsed < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {parsed}")
+    return parsed
+
+
 def parse_args() -> argparse.Namespace:
     """Parse the command line.
 
@@ -71,7 +88,8 @@ def parse_args() -> argparse.Namespace:
         its file variables.
     ``max_workers``
         Optional worker-count override; ``None`` means use
-        ``MERMYDRID_MAX_WORKERS`` (default 4).
+        ``MERMYDRID_MAX_WORKERS`` (default 4).  The value must be a positive
+        integer — argparse exits 2 otherwise.
     """
     parser = argparse.ArgumentParser(
         description=(
@@ -102,11 +120,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--max-workers",
-        type=int,
+        type=_positive_int,
         default=None,
         help=(
             "Maximum number of concurrent mmdc workers (overrides "
-            "MERMYDRID_MAX_WORKERS). Defaults to 4."
+            "MERMYDRID_MAX_WORKERS). Must be a positive integer; defaults to 4."
         ),
     )
     return parser.parse_args()
@@ -181,8 +199,10 @@ def _discover_work_items(md_paths, repo_root):
         except RuntimeError as exc:
             # The document (or one of its snippet includes) cannot be expanded
             # or read, so no block of it is validated.  Record the input error
-            # and keep going with the remaining files.
-            errors.append(str(exc))
+            # and keep going with the remaining files.  The source path is
+            # prefixed so the summary names the document to fix, not just the
+            # missing snippet inside it.
+            errors.append(f"{md_path}: {exc}")
             continue
         if not blocks:
             empty_files.append(md_path)
@@ -268,19 +288,12 @@ def _render_output(work_items, results, empty_files: list[str] | None = None) ->
 
         if is_mmd:
             # Standalone .mmd file — validated directly, no extraction.  The
-            # file content was read during discovery.  The source path is
-            # printed so a failing diagram can be traced to its file, matching
-            # the serial `_validate_mmd_file` output.
-            print(f"Validating standalone diagram: {source_path}")
-            ok = group_results[0][2]
-            if ok:
-                print("  Diagram: PASS")
-            else:
-                print("  Diagram: FAIL")
-                if group_results[0][3]:
-                    print(group_results[0][3])
-            if not ok:
-                overall_failed += 1
+            # file content was read during discovery.  Rendering goes through
+            # the shared helper, so the parallel path prints exactly the same
+            # lines as the serial ``_validate_mmd_file``.
+            overall_failed += _render_mmd_result(
+                source_path, group_results[0][2], group_results[0][3]
+            )
         else:
             # Markdown file — multiple blocks.
             print(f"Found {num_blocks} mermaid diagram(s) in {source_path}")
@@ -318,9 +331,15 @@ def run(md_paths: list[str] | tuple[list[str], list[str]], worker_limit: int | N
 
     Validation is performed concurrently with a bounded thread pool, and the
     results are rendered back in the original (file, diagram) order.
+
+    *worker_limit* must be a positive integer; passing a non-positive value
+    raises ``ValueError`` instead of letting ``ThreadPoolExecutor`` fail with an
+    unhandled error.  ``None`` falls back to ``_worker_limit()``.
     """
     if worker_limit is None:
         worker_limit = _worker_limit()
+    elif worker_limit < 1:
+        raise ValueError(f"worker_limit must be greater than 0, got {worker_limit}")
 
     repo_root = _repo_root()
 
@@ -348,7 +367,14 @@ def run(md_paths: list[str] | tuple[list[str], list[str]], worker_limit: int | N
     return 1 if overall_failed else 0
 
 
-def main():
+def main() -> None:
+    """Run the validator CLI.
+
+    Discovery-only flags (``--discover-md`` / ``--discover-mmd``) print the
+    discovered file lists and exit 0 without requiring ``mmdc``.  Otherwise the
+    ``mmdc`` preflight runs first and exits 2 when the binary is missing; the
+    remaining inputs go to :func:`run`, whose exit code (0/1) is re-raised.
+    """
     # Discovery-only mode: print discovered file lists and exit.
     # These flags are used by the Makefile ($(shell ...)) so the script is
     # the single source of truth for file discovery.  mmdc is not needed here.

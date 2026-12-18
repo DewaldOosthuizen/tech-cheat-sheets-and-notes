@@ -200,6 +200,23 @@ def _run_mmdc(diagram_src: str, timeout: int) -> tuple[bool, str]:
             out_path.unlink(missing_ok=True)
 
 
+def _render_mmd_result(source_path: str, ok: bool, stderr: str) -> int:
+    """Print a standalone .mmd result block and return its exit contribution.
+
+    The rendering lives next to :func:`_validate_mmd_file` so the serial entry
+    point and the parallel CLI renderer cannot drift apart: both call this
+    helper and produce exactly the same lines.
+    """
+    print(f"Validating standalone diagram: {source_path}")
+    if ok:
+        print("  Diagram: PASS")
+        return 0
+    print("  Diagram: FAIL")
+    if stderr:
+        print(stderr)
+    return 1
+
+
 def _validate_mmd_file(mmd_path: str, repo_root: Path) -> int:
     """Validate a standalone .mmd file.  Returns 0 (pass) or 1 (fail).
 
@@ -216,12 +233,5 @@ def _validate_mmd_file(mmd_path: str, repo_root: Path) -> int:
     if content is None:
         print(f"Error: {status.detail}", file=sys.stderr)
         return 1
-    print(f"Validating standalone diagram: {mmd_path}")
     ok, stderr = validate_block(1, content)
-    if ok:
-        print("  Diagram: PASS")
-        return 0
-    print("  Diagram: FAIL")
-    if stderr:
-        print(stderr)
-    return 1
+    return _render_mmd_result(mmd_path, ok, stderr)
