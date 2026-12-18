@@ -141,11 +141,16 @@ class TestMainFileNotFound:
         result = validate_mermaid.run(["/nonexistent/path.md"])
         assert result == 1
 
-    def test_run_prints_error_to_stderr_when_file_missing(self, capsys):
-        validate_mermaid.run(["/nonexistent/path.md"])
+    def test_run_prints_error_to_stderr_when_file_missing(self, tmp_path, capsys):
+        # The repo root is patched to tmp_path so the missing path is inside
+        # it; an out-of-repo path is now rejected before the read with a
+        # different message (see TestOutOfRepoMarkdownRejectedBeforeReading).
+        missing = tmp_path / "missing.md"
+        with patch("validate_mermaid._repo_root", return_value=tmp_path):
+            validate_mermaid.run([str(missing)])
         captured = capsys.readouterr()
         assert "file not found" in captured.err
-        assert "/nonexistent/path.md" in captured.err
+        assert str(missing) in captured.err
 
 
 class TestExtractMermaidBlocks:
@@ -455,15 +460,46 @@ class TestInputGuardsRejectDirectories:
     def test_run_returns_1_for_a_directory(self, tmp_path, capsys):
         directory = tmp_path / "not-a-file.md"
         directory.mkdir()
-        assert validate_mermaid.run([str(directory)]) == 1
+        with patch("validate_mermaid._repo_root", return_value=tmp_path):
+            assert validate_mermaid.run([str(directory)]) == 1
         captured = capsys.readouterr()
         assert f"Error: not a regular file: {directory}" in captured.err
 
-    def test_run_returns_1_for_a_missing_path(self, capsys):
-        missing = "/nonexistent/path.md"
-        assert validate_mermaid.run([missing]) == 1
+    def test_run_returns_1_for_a_missing_path(self, tmp_path, capsys):
+        missing = tmp_path / "missing.md"
+        with patch("validate_mermaid._repo_root", return_value=tmp_path):
+            assert validate_mermaid.run([str(missing)]) == 1
         captured = capsys.readouterr()
         assert f"Error: file not found: {missing}" in captured.err
+
+    def test_resolve_failure_is_reported(self, tmp_path, capsys, monkeypatch):
+        md = tmp_path / "page.md"
+        md.write_text("```mermaid\ngraph TD\n  A --> B\n```\n", encoding="utf-8")
+        real_resolve = Path.resolve
+
+        def flaky_resolve(self, *args, **kwargs):
+            if self == md:
+                raise OSError("cannot resolve")
+            return real_resolve(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "resolve", flaky_resolve)
+        with patch("validate_mermaid._repo_root", return_value=tmp_path):
+            assert validate_mermaid.run([str(md)]) == 1
+        captured = capsys.readouterr()
+        assert "cannot resolve" in captured.err
+
+    def test_read_failure_after_precheck_is_reported(self, tmp_path, capsys):
+        """A swap between the pre-check and the read is caught by the descriptor guard."""
+        md = tmp_path / "page.md"
+        md.write_text("```mermaid\ngraph TD\n  A --> B\n```\n", encoding="utf-8")
+        failure = RegularFileStatus(md, RegularFileReason.UNSTATABLE, "cannot read boom")
+        with (
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+            patch("validate_mermaid.read_regular_file", return_value=(None, failure)),
+        ):
+            assert validate_mermaid.run([str(md)]) == 1
+        captured = capsys.readouterr()
+        assert "cannot read boom" in captured.err
 
 
 class TestInputGuardsAcceptRegularFiles:
@@ -601,7 +637,9 @@ class TestInputGuardsRejectNonRegularMmdFiles:
         device = Path("/dev/null")
         if not device.exists():
             pytest.skip("/dev/null is not available")
-        assert validate_mermaid._discover_work_items([str(device)], tmp_path) is None
+        # repo_root="/" puts the device inside the root so the test reaches the
+        # regular-file guard instead of the out-of-repo containment check.
+        assert validate_mermaid._discover_work_items([str(device)], Path("/")) is None
         captured = capsys.readouterr()
         assert f"Error: not a regular file: {device}" in captured.err
 
@@ -1039,6 +1077,42 @@ class TestTraversalGuard:
         assert "outside repository root" not in captured.err
 
 
+class TestOutOfRepoMarkdownRejectedBeforeReading:
+    """An out-of-repo Markdown input must be rejected before it is opened.
+
+    Regression: the input used to be read (and decoded) before the
+    repository-root containment check, so an out-of-repo file was reported
+    with a decode error instead of "path outside repository root", and a large
+    file was read into memory before it was rejected.
+    """
+
+    def test_out_of_repo_markdown_with_undecodable_bytes_is_rejected_before_decode(
+        self, tmp_path, capsys
+    ):
+        outside = tmp_path / "outside.md"
+        outside.write_bytes(b"\xff\xfe not valid utf-8")
+        assert validate_mermaid.run([str(outside)]) == 1
+        captured = capsys.readouterr()
+        assert "path outside repository root" in captured.err
+        assert "cannot decode" not in captured.err
+
+    def test_symlink_inside_repo_pointing_outside_is_rejected_before_read(self, tmp_path, capsys):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        outside = tmp_path / "outside.md"
+        outside.write_bytes(b"\xff\xfe not valid utf-8")
+        link = repo / "page.md"
+        try:
+            os.symlink(outside, link)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+        with patch("validate_mermaid._repo_root", return_value=repo):
+            assert validate_mermaid.run([str(link)]) == 1
+        captured = capsys.readouterr()
+        assert "path outside repository root" in captured.err
+        assert "cannot decode" not in captured.err
+
+
 class TestValidateBlockDegenerateSvg:
     """Tests for degenerate (empty/missing) SVG guard in validate_block()."""
 
@@ -1299,20 +1373,20 @@ class TestExpandSnippetsUnexpandable:
             mermaid_discovery.expand_snippets('--8<-- "self.md"', tmp_path)
 
     def test_chain_at_the_limit_expands(self, tmp_path):
-        """n0 -> ... -> n9 (leaf) needs exactly _MAX_EXPAND_DEPTH nested includes."""
-        for index in range(9):
+        """n0 -> ... -> n10 (leaf) needs exactly _MAX_EXPAND_DEPTH nested includes."""
+        for index in range(10):
             (tmp_path / f"n{index}.md").write_text(f'--8<-- "n{index + 1}.md"', encoding="utf-8")
-        (tmp_path / "n9.md").write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        (tmp_path / "n10.md").write_text("graph TD\n  A --> B\n", encoding="utf-8")
         result = mermaid_discovery.expand_snippets('--8<-- "n0.md"', tmp_path)
         assert "A --> B" in result
 
     def test_chain_longer_than_limit_raises_depth_error_not_cycle(self, tmp_path):
         """A legitimate chain beyond the nested-include limit gets a depth error."""
-        # The finding's repro: n0 -> ... -> n10 (leaf), 11 nested includes with
+        # n0 -> ... -> n11 (leaf): 11 nested includes, one past the limit, with
         # no cycle, so this must not be reported as a cycle.
-        for index in range(10):
+        for index in range(11):
             (tmp_path / f"n{index}.md").write_text(f'--8<-- "n{index + 1}.md"', encoding="utf-8")
-        (tmp_path / "n10.md").write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        (tmp_path / "n11.md").write_text("graph TD\n  A --> B\n", encoding="utf-8")
         with pytest.raises(RuntimeError, match="maximum depth"):
             mermaid_discovery.expand_snippets('--8<-- "n0.md"', tmp_path)
 

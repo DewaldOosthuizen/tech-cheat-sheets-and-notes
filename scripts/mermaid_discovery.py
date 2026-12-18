@@ -73,23 +73,32 @@ def _resolve_snippet_path(base_dir: Path, rel_path: str) -> Path:
     return abs_path
 
 
-def _read_snippet(base_dir: Path, rel_path: str) -> str:
-    """Read and return the content of the snippet referenced by *rel_path*.
+def _read_resolved_snippet(abs_path: Path) -> str:
+    """Read *abs_path* (already resolved and containment-checked) as text.
 
-    Resolves the path against *base_dir*, enforces that it stays inside
-    *base_dir*, then opens the file once and validates the resulting descriptor
-    with ``fstat`` before reading it, so a directory, FIFO, socket or device
-    can never block or raise a raw OSError and the check cannot be bypassed by
-    replacing the path between the check and the open.  Both snippet expansion
-    paths (the substitution loop in :func:`expand_snippets` and
-    :func:`_expand_snippet`) go through here, so the regular-file guard cannot
-    drift between them.
+    The descriptor guard in :func:`read_regular_file` opens the path once and
+    validates the descriptor with ``fstat``, so a directory, FIFO, socket or
+    device is rejected without blocking; the detail string is surfaced as
+    ``RuntimeError`` so callers fail closed.
     """
-    abs_path = _resolve_snippet_path(base_dir, rel_path)
     content, status = read_regular_file(abs_path)
     if content is None:
         raise RuntimeError(status.detail)
     return content
+
+
+def _read_snippet(base_dir: Path, rel_path: str) -> str:
+    """Read and return the content of the snippet referenced by *rel_path*.
+
+    Resolves the path against *base_dir*, enforces that it stays inside
+    *base_dir*, then reads it through :func:`_read_resolved_snippet`.  Both
+    snippet expansion paths — the substitution loop in
+    :func:`expand_snippets` and :func:`_expand_snippet` — resolve with
+    :func:`_resolve_snippet_path` and then read through
+    :func:`_read_resolved_snippet`, so the regular-file guard and the decode
+    error cannot drift between them.
+    """
+    return _read_resolved_snippet(_resolve_snippet_path(base_dir, rel_path))
 
 
 def _expand_snippet(block_src: str, base_dir: Path) -> str | None:
@@ -128,8 +137,8 @@ def expand_snippets(text: str, base: Path | None = None) -> str:
     currently being expanded are tracked on a stack, so a path that repeats
     while it is still an ancestor is reported as a cycle rather than being
     confused with a chain that merely exceeds _MAX_EXPAND_DEPTH.  A chain of
-    includes deeper than _MAX_EXPAND_DEPTH raises a distinct depth error, while
-    a diamond (the same file included twice by different branches) expands
+    more than _MAX_EXPAND_DEPTH nested includes raises a distinct depth error,
+    while a diamond (the same file included twice by different branches) expands
     normally because each path is popped before its sibling branch is read.
     A directive that cannot be expanded — missing target, non-regular target
     (a directory, FIFO, socket or device), path traversal, or an unresolvable
@@ -149,7 +158,7 @@ def expand_snippets(text: str, base: Path | None = None) -> str:
                 raise RuntimeError(
                     f"Snippet expansion cycle detected: the includes form a loop ({chain})"
                 )
-            if len(stack) >= _MAX_EXPAND_DEPTH:
+            if len(stack) > _MAX_EXPAND_DEPTH:
                 raise RuntimeError(
                     "Snippet expansion reached the maximum depth of "
                     f"{_MAX_EXPAND_DEPTH} nested includes; the include chain is "
@@ -158,10 +167,7 @@ def expand_snippets(text: str, base: Path | None = None) -> str:
                 )
             stack.append(abs_path)
             try:
-                content, status = read_regular_file(abs_path)
-                if content is None:
-                    raise RuntimeError(status.detail)
-                return _expand(content)
+                return _expand(_read_resolved_snippet(abs_path))
             finally:
                 stack.pop()
 

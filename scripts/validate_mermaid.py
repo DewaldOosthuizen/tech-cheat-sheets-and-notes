@@ -33,7 +33,7 @@ from mermaid_validation import (
     _validate_mmd_file,
     validate_block,
 )
-from path_utils import read_regular_file
+from path_utils import check_regular_file, is_regular_file, read_regular_file
 
 # Names re-exported for backward compatibility with callers that imported them
 # from this module before the discovery/validation split.  This list is a ruff
@@ -122,23 +122,27 @@ def _discover_work_items(md_paths, repo_root):
     work_items = []
     for md_path in all_paths:
         path = Path(md_path)
-        # Read each input once through a descriptor that fstat confirms is a
-        # regular file: a directory, FIFO, socket or device is rejected without
-        # blocking and the path cannot be swapped between a check and the read.
-        # The bytes are kept for the suffix-specific handling below, so a
-        # Markdown file is not opened a second time for extraction.
-        content, status = read_regular_file(path)
-        if content is None:
-            print(f"Error: {status.detail}", file=sys.stderr)
-            return None
-
         if path.suffix == ".mmd":
-            # Standalone .mmd file — validated directly, no extraction.
+            # Standalone .mmd file — validated directly, no extraction.  A
+            # standalone diagram may live outside the repository, so unlike
+            # Markdown there is no repository-root containment check; the
+            # descriptor guard still rejects directories, FIFOs, sockets and
+            # devices before any bytes are read and before they can block.
+            content, status = read_regular_file(path)
+            if content is None:
+                print(f"Error: {status.detail}", file=sys.stderr)
+                return None
             work_items.append((md_path, 1, content, True))
             continue
 
-        # Markdown file — extract (and expand snippets) from the content read
-        # above, so there is no second open and no stat-then-read window.
+        # Markdown: resolve the input and check it against the repository root
+        # *before* opening it, so an out-of-repo file — including a symlink
+        # inside the repo that points out — is rejected without being read,
+        # however large it is.  A cheap regular-file pre-check below rejects
+        # non-regular inputs with an accurate reason before opening; the read
+        # itself still goes through a descriptor that fstat confirms, so a
+        # swap between the check and the read cannot change what is read or
+        # block on a FIFO.
         try:
             resolved = path.resolve()
         except (OSError, RuntimeError, ValueError) as exc:
@@ -147,6 +151,21 @@ def _discover_work_items(md_paths, repo_root):
         if not (resolved == repo_root or resolved.is_relative_to(repo_root)):
             print(f"Error: path outside repository root: {md_path}", file=sys.stderr)
             return None
+        if not is_regular_file(resolved):
+            # Report why (missing vs directory/FIFO/device) without opening it;
+            # read_regular_file stays authoritative for the actual read.
+            status = check_regular_file(resolved)
+            print(f"Error: {status.detail}", file=sys.stderr)
+            return None
+        content, status = read_regular_file(resolved)
+        if content is None:
+            # Replaced between the check and the read; the descriptor guard
+            # caught it.
+            print(f"Error: {status.detail}", file=sys.stderr)
+            return None
+
+        # Markdown file — extract (and expand snippets) from the content read
+        # above, so there is no second open and no stat-then-read window.
         try:
             blocks = extract_mermaid_blocks_from_content(content)
         except RuntimeError as exc:
