@@ -247,13 +247,13 @@ def expand_snippets(text: str, base: Path | None = None) -> str:
     fence.  A directive embedded in a mermaid fence alongside other diagram
     text is left untouched — splicing another diagram into a diagram would
     silently alter the block being validated, so such a block is validated as
-    written and fails if it is not valid Mermaid.  Every fenced block is
-    opaque: a directive inside one is example content, not an include, so a
-    literal ``--8<-- "<section>/<slug>.mmd"`` sample nested in a ``text``
-    fence (as in CONTRIBUTING.md) or inside an indented fence (as in
-    AGENTS.md) is left as documentation instead of being resolved as a missing
-    file.  Only fences at column 0 are code fences; indented fences are
-    indented code and are left alone as well.
+    written and fails if it is not valid Mermaid.  Every non-mermaid fenced
+    block is opaque: a directive inside one is example content, not an
+    include, so a literal ``--8<-- "<section>/<slug>.mmd"`` sample nested in
+    a ``text`` fence (as in CONTRIBUTING.md) or inside an indented fence (as
+    in AGENTS.md) is left as documentation instead of being resolved as a
+    missing file.  Only fences at column 0 are code fences; indented fences
+    are indented code and are left alone as well.
 
     A directive that cannot be expanded — missing target, non-regular target
     (a directory, FIFO, socket or device), path traversal, or an unresolvable

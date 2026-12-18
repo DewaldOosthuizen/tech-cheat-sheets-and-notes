@@ -258,35 +258,68 @@ def _validate_work_items(work_items, worker_limit: int) -> list:
     return results
 
 
-def _render_output(work_items, results, empty_files: list[str] | None = None) -> int:
-    """Render the validation results back in original order.
+def _render_output(
+    work_items,
+    results,
+    empty_files: list[str] | None = None,
+    file_order: list[str] | None = None,
+) -> int:
+    """Render the validation results back in original (file, diagram) order.
 
     *work_items* is a list of ``(source_path, diagram_index, diagram_src, is_mmd)``
     tuples.  *results* is the parallel list of ``(source_path, diagram_index, ok,
     stderr, is_mmd)`` tuples.  *empty_files* lists Markdown inputs with no
-    Mermaid block; they render a header without any diagram lines.  Prints
+    Mermaid block; they render a header without any diagram lines.  *file_order*
+    is the ordered list of input paths; when supplied, every file is reported at
+    its position in that order, so an empty file is printed inline with the files
+    around it instead of being hoisted to the top of the output.  Prints
     per-file headers, diagram PASS/FAIL lines, and per-file summaries to stdout
     / WARNING to stderr.  Each file header is printed here and nowhere else.
+
+    When *file_order* is omitted (direct callers) empty files are reported
+    first and the work items follow in order.
 
     Returns the overall failure count (0 = all pass).
     """
     overall_failed = 0
-    for path in empty_files or []:
-        print(f"Found 0 mermaid diagram(s) in {path}")
-        print("WARNING: no mermaid blocks found — check fence syntax.", file=sys.stderr)
-    i = 0
-    while i < len(work_items):
-        source_path, _diagram_index, _diagram_src, is_mmd = work_items[i]
-        # Group consecutive work items with the same source path (a Markdown
-        # file's diagrams are consecutive).
-        j = i
-        while j < len(work_items) and work_items[j][0] == source_path:
-            j += 1
-        group_work_items = work_items[i:j]
-        group_results = results[i:j]
+
+    # Group work items by source path; a file's diagrams are consecutive.
+    groups: list[tuple[str, list[int]]] = []
+    index = 0
+    while index < len(work_items):
+        start = index
+        source_path = work_items[index][0]
+        while index < len(work_items) and work_items[index][0] == source_path:
+            index += 1
+        groups.append((source_path, list(range(start, index))))
+
+    # Build the render units in input order.  When the input order is known a
+    # file with no blocks contributes a unit with no work items, so its header
+    # appears where it belongs; otherwise empty files are reported first (the
+    # historical behaviour of direct callers).
+    if file_order is None:
+        units: list[tuple[str, list[int] | None]] = [(path, None) for path in (empty_files or [])]
+        units.extend(groups)
+    else:
+        by_path: dict[str, list[tuple[str, list[int]]]] = {}
+        for group in groups:
+            by_path.setdefault(group[0], []).append(group)
+        units = []
+        for path in file_order:
+            candidates = by_path.get(path)
+            units.append((path, candidates.pop(0)[1] if candidates else None))
+
+    for source_path, indices in units:
+        if indices is None:
+            print(f"Found 0 mermaid diagram(s) in {source_path}")
+            print("WARNING: no mermaid blocks found — check fence syntax.", file=sys.stderr)
+            continue
+
+        group_work_items = [work_items[k] for k in indices]
+        group_results = [results[k] for k in indices]
         num_blocks = len(group_work_items)
 
-        if is_mmd:
+        if group_work_items[0][3]:
             # Standalone .mmd file — validated directly, no extraction.  The
             # file content was read during discovery.  Rendering goes through
             # the shared helper, so the parallel path prints exactly the same
@@ -294,26 +327,26 @@ def _render_output(work_items, results, empty_files: list[str] | None = None) ->
             overall_failed += _render_mmd_result(
                 source_path, group_results[0][2], group_results[0][3]
             )
-        else:
-            # Markdown file — multiple blocks.
-            print(f"Found {num_blocks} mermaid diagram(s) in {source_path}")
-            failed = 0
-            for k in range(num_blocks):
-                ok = group_results[k][2]
-                stderr = group_results[k][3]
-                idx = group_work_items[k][1]
-                print(f"  Diagram {idx}: {'PASS' if ok else 'FAIL'}")
-                if not ok:
-                    failed += 1
-                    if stderr:
-                        print(stderr)
-            if failed:
-                print(f"\n{failed} diagram(s) failed validation.")
-                overall_failed += failed
-            else:
-                print(f"\nAll {num_blocks} diagram(s) passed.")
+            continue
 
-        i = j
+        # Markdown file — multiple blocks.
+        print(f"Found {num_blocks} mermaid diagram(s) in {source_path}")
+        failed = 0
+        for k in range(num_blocks):
+            ok = group_results[k][2]
+            stderr = group_results[k][3]
+            idx = group_work_items[k][1]
+            print(f"  Diagram {idx}: {'PASS' if ok else 'FAIL'}")
+            if not ok:
+                failed += 1
+                if stderr:
+                    print(stderr)
+        if failed:
+            print(f"\n{failed} diagram(s) failed validation.")
+            overall_failed += failed
+        else:
+            print(f"\nAll {num_blocks} diagram(s) passed.")
+
     return overall_failed
 
 
@@ -343,6 +376,14 @@ def run(md_paths: list[str] | tuple[list[str], list[str]], worker_limit: int | N
 
     repo_root = _repo_root()
 
+    # Normalise the input list (the tuple form is md files followed by .mmd
+    # files) so rendering can report every input at its original position,
+    # including Markdown files that contain no Mermaid block.
+    if isinstance(md_paths, tuple):
+        ordered_inputs = list(md_paths[0]) + list(md_paths[1])
+    else:
+        ordered_inputs = list(md_paths)
+
     # Phase 1: discover / normalise into a flat, ordered work list.  Inputs
     # that cannot be used are recorded in *errors* and skipped, so valid files
     # are still validated and reported; the summary below turns the errors
@@ -352,8 +393,11 @@ def run(md_paths: list[str] | tuple[list[str], list[str]], worker_limit: int | N
     # Phase 2: validate every work item concurrently.
     results = _validate_work_items(work_items, worker_limit)
 
-    # Phase 3: render results back in original order.
-    overall_failed = _render_output(work_items, results, empty_files)
+    # Phase 3: render results back in original order.  Only inputs that could
+    # be used appear; rejected inputs are reported in the error summary below.
+    rendered_paths = {item[0] for item in work_items} | set(empty_files)
+    file_order = [path for path in ordered_inputs if path in rendered_paths]
+    overall_failed = _render_output(work_items, results, empty_files, file_order)
 
     if errors:
         # Flush results first so the error summary follows them even when

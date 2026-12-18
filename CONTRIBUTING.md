@@ -184,13 +184,15 @@ thread pool (see the `MERMYDRID_MAX_WORKERS` / `--max-workers` documentation
 above). The duration of `make mermaid-check` is recorded to measure the
 performance improvement:
 
-1. Record the baseline before the change: `make mermaid-check` (previously
-   ≈240 s with the serial implementation).
+1. Record the baseline before the change: `make mermaid-check` (≈240 s with
+   the serial implementation).
 2. After the change, record the post-change duration the same way, using the
-   same diagram set and environment. Both measurements are compared in the
-   PR description.
+   same diagram set and environment, and compare the two in the PR description.
 
-Baseline: ≈240 s (measured). Post-change: record the measured value here.
+Baseline: ≈240 s with the serial implementation (measured before the change).
+
+Record the post-change duration of `make mermaid-check` in the PR description;
+the baseline and post-change values are compared there.
 
 `validate_mermaid.py` respects two environment variables:
 
@@ -219,8 +221,10 @@ deterministic and every failing diagram is reported against its source file.
 || Exit code | Meaning |
 ||-----------|---------|
 || `0` | All diagrams passed validation (or no diagrams found — see note below). |
-|| `1` | One or more diagrams failed validation, or a specified file was not found. |
+|| `1` | One or more diagrams failed validation, or any input could not be used (missing, non-regular such as a directory or FIFO, outside the repository root, unstatable such as EACCES/ELOOP/an embedded null byte, or snippet expansion failed). |
 || `2` | `mmdc` is not installed or not on `PATH`. |
+
+Input errors are reported on stderr with a specific message (`file not found: <path>`, `not a regular file: <path>`, `path outside repository root: <path>`, or the underlying stat/read/decode error) and force exit `1` even when other inputs still validate; the summary lists them under "N input error(s):". A path that does not exist is reported as missing rather than out-of-repo.
 
 > **Note:** When no Mermaid blocks are found the script emits a WARNING to
 > stderr and exits `0` — it does not treat missing diagrams as an error.

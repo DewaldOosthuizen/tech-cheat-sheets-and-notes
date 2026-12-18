@@ -2508,6 +2508,36 @@ class TestDeterministicOrdering:
             < out.index("Diagram 3: PASS")
         )
 
+    def test_run_reports_an_empty_file_at_its_input_position(self, tmp_path, capsys):
+        """An empty Markdown file renders inline, not before every result.
+
+        Regression: ``_render_output`` printed all empty-file headers first, so
+        ``run([good.md, empty.md])`` reported the empty file before the file
+        that produced the diagram, contradicting the documented original order.
+        """
+        import validate_mermaid
+
+        good = tmp_path / "good.md"
+        good.write_text("```mermaid\ngraph TD\n  A --> B\n```\n", encoding="utf-8")
+        empty = tmp_path / "empty.md"
+        empty.write_text("", encoding="utf-8")
+        block = "graph TD\n  A --> B\n"
+
+        with (
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+            patch(
+                "validate_mermaid.extract_mermaid_blocks_from_content",
+                side_effect=[[block], []],
+            ),
+            patch("validate_mermaid.validate_block", return_value=(True, "")),
+        ):
+            assert validate_mermaid.run([str(good), str(empty)]) == 0
+
+        captured = capsys.readouterr()
+        assert captured.out.index("Found 1 mermaid diagram(s) in") < captured.out.index(
+            "Found 0 mermaid diagram(s) in"
+        )
+
 
 class TestFailureAggregation:
     """Tests for failure aggregation and .mmd file handling.
