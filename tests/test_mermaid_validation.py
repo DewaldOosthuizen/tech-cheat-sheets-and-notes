@@ -1377,13 +1377,19 @@ class TestExtractMermaidBlocksNoExpand:
         assert "A-->B" in blocks[0]
 
 
-class TestExtractMermaidBlocksRuntimeErrorPropagation:
-    """Covers extract_mermaid_blocks(): RuntimeError from _expand_snippet propagates."""
+class TestExtractMermaidBlocksExpansionErrorPropagation:
+    """Covers extract_mermaid_blocks(): RuntimeError from the expand_snippets pre-pass propagates.
 
-    def test_runtime_error_propagates_from_expand_snippet(self, tmp_path):
+    The expansion happens in extract_mermaid_blocks before extraction, so the
+    missing target is resolved there; the test deliberately does not call
+    _expand_snippet (that path has its own tests in
+    TestExpandSnippetFileRead / TestExpandSnippetsUnexpandable).
+    """
+
+    def test_runtime_error_propagates_from_expand_snippets_pre_pass(self, tmp_path):
         md = tmp_path / "page.md"
         md.write_text('```mermaid\n--8<-- "missing.mmd"\n```\n', encoding="utf-8")
-        with pytest.raises(RuntimeError):
+        with pytest.raises(RuntimeError, match="file not found"):
             mermaid_discovery.extract_mermaid_blocks(str(md), snippet_base=tmp_path)
 
 

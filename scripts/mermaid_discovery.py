@@ -33,11 +33,19 @@ def _repo_root() -> Path:
 
 
 def _extract_from_text(text: str) -> list[str]:
-    """Extract mermaid diagram sources from a Markdown string.
+    """Extract raw mermaid diagram sources from a Markdown string.
 
-    Snippet directives (``--8<-- "path"``) inside fenced blocks are left as-is
-    here; callers that need expansion must call ``_expand_snippet`` on each
-    returned block.
+    This helper intentionally returns blocks unchanged: it performs no snippet
+    expansion.  ``extract_mermaid_blocks`` expands every ``--8<--`` directive in
+    the document up front (see :func:`expand_snippets`) and only then calls
+    this function, so the blocks it returns are already fully expanded.
+
+    ``_expand_snippet`` remains available as a single-block helper for callers
+    that need to resolve one directive in isolation (it is re-exported from
+    ``validate_mermaid`` for backward compatibility), but
+    ``extract_mermaid_blocks`` deliberately no longer loops over blocks and
+    applies it — doing so would duplicate the pre-pass and re-run the
+    regular-file guard on already-expanded content.
 
     The regex tolerates trailing whitespace on the opening fence line
     (e.g. ```mermaid   ) and Windows-style CRLF line endings.
@@ -153,11 +161,14 @@ def extract_mermaid_blocks(
 ) -> list[str]:
     """Extract (and optionally expand) mermaid blocks from a Markdown file.
 
-    When *do_expand_snippets* is True (the default), each block that contains
-    a ``--8<-- "..."`` directive is replaced with the content of the
-    referenced ``.mmd`` file so the actual diagram source is validated.
+    When *do_expand_snippets* is True (the default), the document is expanded in
+    a pre-pass before extraction, so every ``--8<-- "..."`` directive anywhere
+    in it — including top-level ones and those inside fences — is resolved
+    against the referenced ``.mmd`` file and the actual diagram source is
+    validated.  With ``do_expand_snippets`` False, directives are left intact
+    and returned as raw blocks.
 
-    The function also performs a pre-pass to expand top-level snippet directives
+    That pre-pass also expands top-level snippet directives
     (e.g. ``--8<-- "azure/diagrams/networking/decision-flow.mmd"`` inside a section
     snippet file) before extracting mermaid blocks.  Expansion is strict: a
     directive that cannot be resolved (missing or non-regular target, path
