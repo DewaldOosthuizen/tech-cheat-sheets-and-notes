@@ -303,13 +303,13 @@ class TestExpandSnippetsRecursive:
             result = expand_snippets('--8<-- "outer.md"', base=base)
             assert result == "INNER CONTENT", f"Recursive expansion failed; got: {result!r}"
 
-    def test_expand_snippets_missing_file_left_unexpanded(self) -> None:
-        """Missing snippet references are left as-is (not raised as error)."""
+    def test_expand_snippets_missing_file_raises(self) -> None:
+        """Missing snippet references raise instead of being silently skipped."""
         import validate_mermaid
 
         original = '--8<-- "nonexistent/file.md"'
-        result = validate_mermaid.expand_snippets(original)
-        assert result == original
+        with pytest.raises(RuntimeError, match="file not found"):
+            validate_mermaid.expand_snippets(original)
 
 
 # ── Issue 5: Makefile glob-based MD_FILES_VALIDATE ────────────────────────────

@@ -9,7 +9,9 @@ mmdc output cleanup and degenerate-SVG messages in ``mermaid_validation.py``.
 import os
 import re
 import shutil
+import tempfile
 import threading
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,6 +24,11 @@ from path_utils import is_regular_file, regular_file_error
 
 MAKEFILE = REPO_ROOT / "Makefile"
 RELEASE_YML = REPO_ROOT / ".github" / "workflows" / "release.yml"
+
+# A Puppeteer config path that is guaranteed not to exist.  Tests that mock the
+# config as absent now point the module global at a real missing path so the
+# shared regular-file guard runs instead of a stubbed .exists() return value.
+_MISSING_CONFIG = Path(tempfile.gettempdir()) / f"puppeteer-config-missing-{uuid.uuid4().hex}.json"
 
 
 def _call_with_deadline(func, *args, deadline: float = 5.0, **kwargs):
@@ -400,10 +407,9 @@ class TestInputGuardsAcceptRegularFiles:
         mmd = tmp_path / "flow.mmd"
         mmd.write_text("flowchart LR\n  A-->B\n", encoding="utf-8")
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.validate_block", return_value=(True, "")),
         ):
-            mock_cfg.exists.return_value = False
             assert mermaid_validation._validate_mmd_file(str(mmd), tmp_path) == 0
 
     def test_validate_mmd_file_accepts_a_symlink_to_a_regular_file(self, tmp_path):
@@ -415,10 +421,9 @@ class TestInputGuardsAcceptRegularFiles:
         except (OSError, NotImplementedError) as exc:
             pytest.skip(f"symlinks unavailable: {exc}")
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.validate_block", return_value=(True, "")),
         ):
-            mock_cfg.exists.return_value = False
             assert mermaid_validation._validate_mmd_file(str(link), tmp_path) == 0
 
 
@@ -587,8 +592,11 @@ class TestRunFileReadErrors:
 class TestValidateBlockPuppeteerConfig:
     """Tests for puppeteer config branch in validate_block()."""
 
-    def test_validate_block_appends_puppeteer_config_when_present(self):
+    def test_validate_block_appends_puppeteer_config_when_present(self, tmp_path):
         import subprocess
+
+        config = tmp_path / "puppeteer-config.json"
+        config.write_text("{}", encoding="utf-8")
 
         def _write_svg_and_succeed(cmd, **kwargs):
             input_flag = cmd.index("--input")
@@ -599,18 +607,17 @@ class TestValidateBlockPuppeteerConfig:
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", config),
             patch(
                 "mermaid_validation.subprocess.run",
                 side_effect=_write_svg_and_succeed,
             ) as mock_run,
         ):
-            mock_cfg.exists.return_value = True
-            mock_cfg.__str__ = lambda s: "/tmp/puppeteer-config.json"
             ok, _ = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is True
         call_args = mock_run.call_args[0][0]
         assert "--puppeteerConfigFile" in call_args
+        assert call_args[call_args.index("--puppeteerConfigFile") + 1] == str(config)
 
     def test_validate_block_returns_true_on_success(self):
         import subprocess
@@ -624,13 +631,107 @@ class TestValidateBlockPuppeteerConfig:
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
-            patch("mermaid_validation.subprocess.run", side_effect=_write_svg_and_succeed),
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
+            patch(
+                "mermaid_validation.subprocess.run",
+                side_effect=_write_svg_and_succeed,
+            ) as mock_run,
         ):
-            mock_cfg.exists.return_value = False
             ok, stderr = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is True
         assert stderr == ""
+        call_args = mock_run.call_args[0][0]
+        assert "--puppeteerConfigFile" not in call_args
+
+
+class TestPuppeteerConfigRejectsNonRegularFiles:
+    """A Puppeteer config that exists but is not a regular file must not reach mmdc."""
+
+    @staticmethod
+    def _make_fifo(path: Path) -> None:
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("os.mkfifo is unavailable on this platform")
+        os.mkfifo(path)
+
+    def test_fifo_config_fails_fast_without_calling_mmdc(self, tmp_path):
+        import subprocess
+
+        fifo = tmp_path / "puppeteer-config.json"
+        self._make_fifo(fifo)
+        calls = []
+
+        def _record(cmd, **kwargs):
+            calls.append(cmd)
+            out_path = Path(cmd[cmd.index("--input") + 1]).with_suffix(".svg")
+            out_path.write_bytes(b"<svg>" + b"x" * 200 + b"</svg>")
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with patch("mermaid_validation.PUPPETEER_CONFIG", fifo):
+            ok, message = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
+
+        assert ok is False
+        assert "PUPPETEER_CONFIG is not a regular file" in message
+        assert calls == [], "mmdc must not be invoked with a non-regular config"
+
+    def test_directory_config_fails_fast_without_calling_mmdc(self, tmp_path):
+        import subprocess
+
+        config_dir = tmp_path / "puppeteer-config.json"
+        config_dir.mkdir()
+        calls = []
+
+        def _record(cmd, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with patch("mermaid_validation.PUPPETEER_CONFIG", config_dir):
+            ok, message = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
+
+        assert ok is False
+        assert "PUPPETEER_CONFIG is not a regular file" in message
+        assert calls == []
+
+    def test_unstatable_config_warns_and_omits_the_flag(self):
+        import subprocess
+
+        # An embedded null byte makes os.stat raise ValueError, which the guard
+        # reports as "cannot stat path" (distinct from a missing path).
+        unstatable = "\0"
+        calls = []
+
+        def _record(cmd, **kwargs):
+            calls.append(cmd)
+            out_path = Path(cmd[cmd.index("--input") + 1]).with_suffix(".svg")
+            out_path.write_bytes(b"<svg>" + b"x" * 200 + b"</svg>")
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with (
+            patch("mermaid_validation.PUPPETEER_CONFIG", unstatable),
+            patch("mermaid_validation.subprocess.run", side_effect=_record),
+        ):
+            ok, _ = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
+
+        assert ok is True
+        assert calls
+        assert all("--puppeteerConfigFile" not in cmd for cmd in calls)
+
+    def test_validate_block_does_not_retry_a_non_regular_config(self, tmp_path):
+        import subprocess
+
+        attempts = []
+
+        def _record(cmd, **kwargs):
+            attempts.append(cmd)
+            return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="")
+
+        config_dir = tmp_path / "puppeteer-config.json"
+        config_dir.mkdir()
+        with patch("mermaid_validation.PUPPETEER_CONFIG", config_dir):
+            ok, message = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
+
+        assert ok is False
+        assert "PUPPETEER_CONFIG is not a regular file" in message
+        assert attempts == []
 
 
 class TestParseArgs:
@@ -799,10 +900,9 @@ class TestValidateBlockDegenerateSvg:
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", side_effect=_write_empty_svg_and_succeed),
         ):
-            mock_cfg.exists.return_value = False
             ok, msg = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is False
         assert msg == "mmdc produced an empty/degenerate SVG (possible silent render failure)"
@@ -829,13 +929,12 @@ class TestRunMmdcOutputDirectory:
 
         try:
             with (
-                patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+                patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
                 patch(
                     "mermaid_validation.subprocess.run",
                     side_effect=_succeed_and_create_directory,
                 ),
             ):
-                mock_cfg.exists.return_value = False
                 ok, message = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
             assert ok is False
             assert message == f"mmdc did not produce a regular output file: {artefacts[0]}"
@@ -857,13 +956,12 @@ class TestRunMmdcOutputDirectory:
 
         try:
             with (
-                patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+                patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
                 patch(
                     "mermaid_validation.subprocess.run",
                     side_effect=_succeed_and_create_directory,
                 ),
             ):
-                mock_cfg.exists.return_value = False
                 ok, _ = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
             assert ok is False
             assert artefacts, "expected the mock to create the .svg directory"
@@ -888,13 +986,12 @@ class TestRunMmdcOutputDirectory:
         message = None
         try:
             with (
-                patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+                patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
                 patch(
                     "mermaid_validation.subprocess.run",
                     side_effect=_write_svg_and_succeed,
                 ),
             ):
-                mock_cfg.exists.return_value = False
                 ok, message = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
             assert ok is True
             assert message == ""
@@ -921,13 +1018,12 @@ class TestRunMmdcOutputDirectory:
         ok = None
         try:
             with (
-                patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+                patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
                 patch(
                     "mermaid_validation.subprocess.run",
                     side_effect=_write_svg_and_succeed,
                 ),
             ):
-                mock_cfg.exists.return_value = False
                 ok, _ = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
             assert ok is True
             assert artefacts
@@ -1018,13 +1114,25 @@ class TestExpandSnippetFileRead:
             mermaid_discovery._expand_snippet(block, tmp_path)
 
 
-class TestExpandSnippetsOSError:
-    """Covers expand_snippets(): an OSError leaves the directive unexpanded."""
+class TestExpandSnippetsUnexpandable:
+    """Covers expand_snippets(): unexpandable directives raise (AC-3)."""
 
-    def test_missing_file_directive_left_unexpanded(self, tmp_path):
+    def test_missing_file_directive_raises(self, tmp_path):
         directive = '--8<-- "missing/file.md"'
-        result = mermaid_discovery.expand_snippets(directive, tmp_path)
-        assert result == directive
+        with pytest.raises(RuntimeError, match="file not found"):
+            mermaid_discovery.expand_snippets(directive, tmp_path)
+
+    def test_cyclic_include_raises_instead_of_hanging(self, tmp_path):
+        (tmp_path / "a.md").write_text('--8<-- "b.md"', encoding="utf-8")
+        (tmp_path / "b.md").write_text('--8<-- "a.md"', encoding="utf-8")
+        with pytest.raises(RuntimeError, match="did not stabilise"):
+            mermaid_discovery.expand_snippets('--8<-- "a.md"', tmp_path)
+
+    def test_undecodable_snippet_raises(self, tmp_path):
+        bad = tmp_path / "bad.mmd"
+        bad.write_bytes(b"\xff\xfe invalid utf-8")
+        with pytest.raises(RuntimeError, match="Cannot read snippet file"):
+            mermaid_discovery.expand_snippets('--8<-- "bad.mmd"', tmp_path)
 
 
 class TestExpandSnippetNonRegular:
@@ -1036,12 +1144,57 @@ class TestExpandSnippetNonRegular:
             pytest.skip("os.mkfifo is unavailable on this platform")
         os.mkfifo(path)
 
-    def test_expand_snippets_leaves_a_fifo_directive_unexpanded(self, tmp_path):
+    def test_expand_snippets_raises_for_a_fifo_directive(self, tmp_path):
         fifo = tmp_path / "pipe.mmd"
         self._make_fifo(fifo)
         directive = '--8<-- "pipe.mmd"'
-        result = _call_with_deadline(mermaid_discovery.expand_snippets, directive, tmp_path)
-        assert result == directive
+        with pytest.raises(RuntimeError, match="not a regular file"):
+            _call_with_deadline(mermaid_discovery.expand_snippets, directive, tmp_path)
+
+    def test_extract_blocks_rejects_a_top_level_fifo_snippet(self, tmp_path):
+        """A non-regular top-level include must fail extraction, not be skipped."""
+        fifo = tmp_path / "pipe.mmd"
+        self._make_fifo(fifo)
+        page = tmp_path / "page.md"
+        page.write_text(
+            '```mermaid\ngraph TD\n  A --> B\n```\n--8<-- "pipe.mmd"\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(RuntimeError, match="not a regular file"):
+            mermaid_discovery.extract_mermaid_blocks(str(page), snippet_base=tmp_path)
+
+    def test_run_returns_1_for_a_top_level_fifo_snippet(self, tmp_path, capsys):
+        """Regression: the run must not exit 0 while an include is unexpanded."""
+        docs = tmp_path / "docs"
+        docs.mkdir()
+        fifo = docs / "pipe.mmd"
+        self._make_fifo(fifo)
+        page = tmp_path / "page.md"
+        page.write_text(
+            '```mermaid\ngraph TD\n  A --> B\n```\n--8<-- "pipe.mmd"\n',
+            encoding="utf-8",
+        )
+        with (
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+            patch("mermaid_discovery._repo_root", return_value=tmp_path),
+        ):
+            assert validate_mermaid.run([str(page)]) == 1
+        captured = capsys.readouterr()
+        assert "not a regular file" in captured.err
+
+    def test_run_returns_1_for_a_top_level_missing_snippet(self, tmp_path, capsys):
+        page = tmp_path / "page.md"
+        page.write_text(
+            '```mermaid\ngraph TD\n  A --> B\n```\n--8<-- "missing.mmd"\n',
+            encoding="utf-8",
+        )
+        with (
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+            patch("mermaid_discovery._repo_root", return_value=tmp_path),
+        ):
+            assert validate_mermaid.run([str(page)]) == 1
+        captured = capsys.readouterr()
+        assert "file not found" in captured.err
 
     def test_extract_blocks_rejects_a_fifo_snippet_without_blocking(self, tmp_path):
         fifo = tmp_path / "pipe.mmd"
@@ -1064,12 +1217,12 @@ class TestExpandSnippetRejectsTraversal:
 
 
 class TestExpandSnippetsRejectsTraversal:
-    """expand_snippets leaves traversal directives unexpanded."""
+    """expand_snippets raises on traversal directives instead of skipping them."""
 
     def test_rejects_traversal(self, tmp_path):
         directive = '--8<-- "../../../../etc/passwd"'
-        result = mermaid_discovery.expand_snippets(directive, tmp_path)
-        assert result == directive
+        with pytest.raises(RuntimeError, match="escapes base directory"):
+            mermaid_discovery.expand_snippets(directive, tmp_path)
 
 
 class TestExtractMermaidBlocksNoExpand:
@@ -1103,10 +1256,9 @@ class TestValidateBlockNonZeroReturnCode:
             args=[], returncode=1, stdout="", stderr="syntax error"
         )
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", return_value=mock_result),
         ):
-            mock_cfg.exists.return_value = False
             ok, err = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is False
         assert "syntax error" in err
@@ -1122,10 +1274,9 @@ class TestValidateBlockStderrEmptyStdoutPresent:
             args=[], returncode=1, stdout="parse error: unexpected token", stderr=""
         )
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", return_value=mock_result),
         ):
-            mock_cfg.exists.return_value = False
             ok, err = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is False
         assert err == "parse error: unexpected token"
@@ -1137,7 +1288,7 @@ class TestValidateBlockStderrEmptyStdoutPresent:
             args=[], returncode=1, stdout="syntax error", stderr=""
         )
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", return_value=mock_result),
             patch(
                 "validate_mermaid.extract_mermaid_blocks",
@@ -1147,7 +1298,6 @@ class TestValidateBlockStderrEmptyStdoutPresent:
             # no longer calls it).
             patch("validate_mermaid.regular_file_error", return_value=None),
         ):
-            mock_cfg.exists.return_value = False
             validate_mermaid.run(["docs/test.md"])
         captured = capsys.readouterr()
         assert "syntax error" in captured.out
@@ -1182,10 +1332,9 @@ class TestValidateBlockRetryCountEnv:
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", side_effect=_fail_once_then_succeed),
         ):
-            mock_cfg.exists.return_value = False
             ok, _ = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is True
         assert len(attempts) == 2
@@ -1220,11 +1369,10 @@ class TestValidateBlockRetryDelayEnv:
             return None
 
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", side_effect=_fail_once_then_succeed),
             patch("time.sleep", fake_sleep),
         ):
-            mock_cfg.exists.return_value = False
             ok, _ = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is True
         assert len(attempts) == 2
@@ -1249,10 +1397,9 @@ class TestValidateBlockRetryCountCustom:
 
         with (
             patch.dict("mermaid_validation.os.environ", {"MMDC_RETRY_COUNT": "0"}),
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", side_effect=_always_fail),
         ):
-            mock_cfg.exists.return_value = False
             ok, err = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is False
         assert len(attempts) == 1
@@ -1279,10 +1426,9 @@ class TestValidateBlockRetryCountCustom:
 
         with (
             patch.dict("mermaid_validation.os.environ", {"MMDC_RETRY_COUNT": "2"}),
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", side_effect=_fail_twice_then_succeed),
         ):
-            mock_cfg.exists.return_value = False
             ok, _ = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is True
         assert len(attempts) == 3  # 2 retries + 1 initial = 3 total
@@ -1300,10 +1446,9 @@ class TestValidateBlockNoRetryOnFileNotFoundError:
             raise FileNotFoundError("mmdc not found")
 
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", side_effect=_raise_file_not_found),
         ):
-            mock_cfg.exists.return_value = False
             ok, err = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is False
         assert err == "mmdc binary not found on PATH"
@@ -1340,11 +1485,10 @@ class TestValidateBlockRetryDelayCustom:
 
         with (
             patch.dict("mermaid_validation.os.environ", {"MMDC_RETRY_DELAY_SECONDS": "5"}),
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", side_effect=_fail_once_then_succeed),
             patch("time.sleep", fake_sleep),
         ):
-            mock_cfg.exists.return_value = False
             ok, _ = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is True
         assert len(attempts) == 2
@@ -1373,10 +1517,9 @@ class TestValidateBlockRetryOnlyTransient:
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", side_effect=_timeout_once_then_succeed),
         ):
-            mock_cfg.exists.return_value = False
             ok, _ = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is True
         assert len(attempts) == 2
@@ -1404,10 +1547,9 @@ class TestValidateBlockRetryOnlyTransient:
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", side_effect=_degenerate_once_then_succeed),
         ):
-            mock_cfg.exists.return_value = False
             ok, _ = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is True
         assert len(attempts) == 2
@@ -1431,10 +1573,9 @@ class TestValidateMmdFile:
         mmd = tmp_path / "flow.mmd"
         mmd.write_text("flowchart LR\n  A-->B\n", encoding="utf-8")
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.validate_block", return_value=(True, "")),
         ):
-            mock_cfg.exists.return_value = False
             result = mermaid_validation._validate_mmd_file(str(mmd), tmp_path)
         assert result == 0
 
@@ -1442,10 +1583,9 @@ class TestValidateMmdFile:
         mmd = tmp_path / "flow.mmd"
         mmd.write_text("flowchart LR\n  A-->B\n", encoding="utf-8")
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.validate_block", return_value=(False, "bad diagram")),
         ):
-            mock_cfg.exists.return_value = False
             result = mermaid_validation._validate_mmd_file(str(mmd), tmp_path)
         assert result == 1
 

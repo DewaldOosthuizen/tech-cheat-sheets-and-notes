@@ -6,17 +6,23 @@ Exit codes
 0 — All diagrams passed validation.  Also returned when a file contains no
     Mermaid blocks (a WARNING is emitted to stderr, but the absence of
     diagrams is not treated as an error).
-1 — One or more diagrams failed validation, or a specified file was not found
-    or lies outside the repository root.
+1 — One or more diagrams failed validation, or a specified file was not found,
+    is not a regular file (a directory, FIFO, socket or device), lies outside
+    the repository root, or cannot be stat'ed (EACCES, ELOOP, an embedded null
+    byte).
 2 — ``mmdc`` is not installed or not on PATH.  Install it with:
         npm install -g @mermaid-js/mermaid-cli
 
 Environment variables
 ---------------------
 ``PUPPETEER_CONFIG_FILE``
-    Path to a Puppeteer configuration JSON file.  When set and the file exists,
-    ``validate_block()`` passes ``--puppeteerConfigFile`` to ``mmdc``.
-    Defaults to ``<tmpdir>/puppeteer-config.json`` when unset.
+    Path to a Puppeteer configuration JSON file.  When it is a regular file,
+    ``validate_block()`` passes ``--puppeteerConfigFile`` to ``mmdc``.  If it
+    exists but is not a regular file (directory, FIFO, socket or device)
+    validation fails instead of handing an unusable path to mmdc; a stat
+    failure (EACCES, ELOOP, embedded null byte) or a missing path means the
+    flag is omitted, with a warning for stat failures.  Defaults to
+    ``<tmpdir>/puppeteer-config.json`` when unset.
 
 ``MMDC_TIMEOUT_SECONDS``
     Maximum wall-clock time (seconds) that ``validate_block()`` will wait for
@@ -74,6 +80,9 @@ def validate_block(index, diagram_src, timeout: int | None = None):
         # FileNotFoundError is permanent — do not retry.
         if "mmdc binary not found on PATH" in stderr:
             return False, stderr
+        # A non-regular Puppeteer config is a deterministic misconfiguration.
+        if "PUPPETEER_CONFIG is not a regular file" in stderr:
+            return False, stderr
     return False, last_error
 
 
@@ -87,10 +96,21 @@ def _run_mmdc(diagram_src: str, timeout: int) -> tuple[bool, str]:
     out_path = tmp_path.with_suffix(".svg")
     try:
         cmd = ["mmdc", "--input", str(tmp_path), "--output", str(out_path)]
-        # Optional config: exists() is intentional, because is_file() would silently
-        # drop --puppeteerConfigFile when the path is a directory.
-        if PUPPETEER_CONFIG.exists():
+        # Resolve the optional Puppeteer config through the shared guard: a
+        # directory, FIFO, socket or device must never reach mmdc (a FIFO would
+        # block, a directory would fail with a confusing error).  A missing or
+        # unstat-able path simply means "no config"; a stat failure is warned
+        # about rather than hidden.
+        config_error = regular_file_error(PUPPETEER_CONFIG)
+        if config_error is None:
             cmd += ["--puppeteerConfigFile", str(PUPPETEER_CONFIG)]
+        elif config_error.startswith("not a regular file:"):
+            return False, f"PUPPETEER_CONFIG is not a regular file: {PUPPETEER_CONFIG}"
+        elif config_error.startswith("cannot stat path:"):
+            print(
+                f"Warning: ignoring PUPPETEER_CONFIG ({config_error}); rendering without it",
+                file=sys.stderr,
+            )
         result = subprocess.run(
             cmd,
             capture_output=True,

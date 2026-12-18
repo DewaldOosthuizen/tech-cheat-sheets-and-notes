@@ -116,9 +116,11 @@ class TestExistenceCheckInvariant:
     OS_PATH_CALLS: ClassVar[frozenset[str]] = frozenset(
         {"os.path.exists", "os.path.isfile", "os.path.isdir"}
     )
-    # The optional Puppeteer config is allowed to exist as a directory and must
-    # still be handed to mmdc, so its .exists() is the single permitted raw call.
-    ALLOWED_RAW_CALLS: ClassVar[dict[str, set[str]]] = {"_run_mmdc": {"PUPPETEER_CONFIG.exists"}}
+    # Every existence decision site routes through one of these shared
+    # path_utils helpers: the predicate for pure checks, the guard that also
+    # produces the error message for input rejection.  No raw pathlib predicate
+    # (including PUPPETEER_CONFIG.exists()) is permitted anywhere.
+    ALLOWED_RAW_CALLS: ClassVar[dict[str, set[str]]] = {}
 
     @staticmethod
     def _dotted_name(node):

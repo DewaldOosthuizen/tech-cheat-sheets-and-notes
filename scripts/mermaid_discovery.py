@@ -86,8 +86,11 @@ def expand_snippets(text: str, base: Path | None = None) -> str:
     code importing via conftest) still work.
 
     Expansion is applied recursively until the text stabilises or
-    _MAX_EXPAND_DEPTH passes are exhausted.  Directives referencing
-    missing files are left unexpanded.
+    _MAX_EXPAND_DEPTH passes are exhausted.  A directive that cannot be
+    expanded — missing target, non-regular target (a directory, FIFO, socket
+    or device) or path traversal — raises ``RuntimeError`` instead of being
+    left unexpanded: silently skipping it would let validation pass without
+    checking the referenced diagram.
     """
     if base is None:
         base = _repo_root() / "docs"
@@ -96,21 +99,28 @@ def expand_snippets(text: str, base: Path | None = None) -> str:
         rel = m.group(1)
         abs_path = (base / rel).resolve()
         if not abs_path.is_relative_to(base.resolve()):
-            return m.group(0)
-        # A FIFO or device at the snippet target would block read_text() with no
-        # timeout; leave such directives unexpanded, as missing files are.
-        if not is_regular_file(abs_path):
-            return m.group(0)
+            raise RuntimeError(f"Snippet path escapes base directory: {abs_path}")
+        error = regular_file_error(abs_path)
+        if error is not None:
+            raise RuntimeError(error)
         try:
             return abs_path.read_text(encoding="utf-8")
-        except OSError:
-            return m.group(0)
+        except (OSError, UnicodeDecodeError) as exc:
+            raise RuntimeError(f"Cannot read snippet file {abs_path}: {exc}") from exc
 
     for _ in range(_MAX_EXPAND_DEPTH):
         expanded = _SNIPPET_RE.sub(_replace, text)
         if expanded == text:
             break
         text = expanded
+
+    # _replace always raises for an unexpandable directive, so a surviving
+    # directive here means expansion never stabilised (e.g. a cyclic include).
+    if _SNIPPET_RE.search(text):
+        raise RuntimeError(
+            "Snippet expansion did not stabilise; a directive could not be "
+            f"expanded after {_MAX_EXPAND_DEPTH} passes"
+        )
     return text
 
 
@@ -128,7 +138,10 @@ def extract_mermaid_blocks(
 
     The function also performs a pre-pass to expand top-level snippet directives
     (e.g. ``--8<-- "azure/diagrams/networking/decision-flow.mmd"`` inside a section
-    snippet file) before extracting mermaid blocks.
+    snippet file) before extracting mermaid blocks.  Expansion is strict: a
+    directive that cannot be resolved (missing or non-regular target, or path
+    traversal) raises ``RuntimeError`` here, so the document is never validated
+    with an include silently skipped.
 
     *snippet_base* controls the root directory used to resolve snippet paths.
     It must match the ``base_path`` entry in the ``pymdownx.snippets``
