@@ -55,7 +55,7 @@ from path_utils import (
     RegularFileStatus,
     check_regular_file,
     is_regular_file,
-    regular_file_error,
+    read_regular_file,
 )
 
 _default_puppeteer_config = Path(tempfile.gettempdir()) / "puppeteer-config.json"
@@ -202,21 +202,23 @@ def _run_mmdc(diagram_src: str, timeout: int) -> tuple[bool, str]:
 def _validate_mmd_file(mmd_path: str, repo_root: Path) -> int:
     """Validate a standalone .mmd file.  Returns 0 (pass) or 1 (fail)."""
     path = Path(mmd_path)
-    error = regular_file_error(path)
-    if error is not None:
-        print(f"Error: {error}", file=sys.stderr)
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"Error: cannot resolve {mmd_path}: {exc}", file=sys.stderr)
         return 1
-    resolved = path.resolve()
     if not (resolved == repo_root or resolved.is_relative_to(repo_root)):
         print(f"Error: path outside repository root: {mmd_path}", file=sys.stderr)
         return 1
-    try:
-        diagram_src = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        print(f"Cannot read {mmd_path}: {exc}", file=sys.stderr)
+    # Read through one descriptor that fstat confirms is a regular file, so the
+    # existence check and the read cannot be separated by a path swap and a
+    # FIFO/socket/device is rejected without blocking.
+    content, status = read_regular_file(path)
+    if content is None:
+        print(f"Error: {status.detail}", file=sys.stderr)
         return 1
     print(f"Validating standalone diagram: {mmd_path}")
-    ok, stderr = validate_block(1, diagram_src)
+    ok, stderr = validate_block(1, content)
     if ok:
         print("  Diagram: PASS")
         return 0

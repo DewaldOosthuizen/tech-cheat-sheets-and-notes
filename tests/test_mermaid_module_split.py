@@ -316,11 +316,12 @@ class TestOwningModuleLookupRule:
         assert "MIN_VALID_SVG_SIZE_BYTES" in source
 
     def test_extract_mermaid_blocks_resolves_helpers_in_discovery_module(self):
-        source = inspect.getsource(mermaid_discovery.extract_mermaid_blocks)
+        source = inspect.getsource(mermaid_discovery.extract_mermaid_blocks_from_content)
         assert "expand_snippets" in source
         assert "_extract_from_text" in source
         # The pre-pass expands every directive, so a per-block second pass would
         # be dead code and would duplicate the regular-file guard.  This
         # assertion fails if that dead loop is reintroduced.
-        assert "for block in raw_blocks" not in source
-        assert "_expand_snippet(block" not in source
+        public_source = inspect.getsource(mermaid_discovery.extract_mermaid_blocks)
+        assert "for block in raw_blocks" not in public_source
+        assert "_expand_snippet(block" not in public_source

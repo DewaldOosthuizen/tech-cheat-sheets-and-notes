@@ -277,15 +277,18 @@ class TestExpandSnippetsRecursive:
             "validate_mermaid must define _MAX_EXPAND_DEPTH"
         )
 
-    def test_expand_snippets_has_loop(self) -> None:
-        import inspect
+    def test_expand_snippets_cycle_is_reported_by_path_not_text(self, tmp_path):
+        """A newline-terminated cycle is a cycle, not a depth-limit error.
 
+        The old whole-text comparison saw one extra newline per pass and reported
+        the include chain as deeper than the limit, even though it never terminates.
+        """
+        (tmp_path / "a.md").write_text('--8<-- "b.md"\n', encoding="utf-8")
+        (tmp_path / "b.md").write_text('--8<-- "a.md"\n', encoding="utf-8")
         import validate_mermaid
 
-        src = inspect.getsource(validate_mermaid.expand_snippets)
-        assert "for _ in range(_MAX_EXPAND_DEPTH)" in src, (
-            "expand_snippets missing depth-limited loop"
-        )
+        with pytest.raises(RuntimeError, match="cycle detected"):
+            validate_mermaid.expand_snippets('--8<-- "a.md"', tmp_path)
 
     def test_expand_snippets_stabilizes(self) -> None:
         """A snippet that references another snippet is fully expanded."""

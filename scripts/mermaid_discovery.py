@@ -122,11 +122,15 @@ def expand_snippets(text: str, base: Path | None = None) -> str:
     defaults to ``<repo>/docs/`` so callers that omit *base* (e.g. test
     code importing via conftest) still work.
 
-    Expansion is applied recursively until no directive remains or
-    _MAX_EXPAND_DEPTH passes have been made.  A directive that expands to text
-    already seen means the includes form a cycle and raises ``RuntimeError``;
-    exhausting the pass limit without a repeat means the chain is simply deeper
-    than the limit and raises a distinct ``RuntimeError`` naming that limit.
+    Expansion is applied depth-first: each directive is replaced by the expanded
+    content of the file it names, and that content's directives are expanded
+    before the enclosing text continues.  The resolved paths of the includes
+    currently being expanded are tracked on a stack, so a path that repeats
+    while it is still an ancestor is reported as a cycle rather than being
+    confused with a chain that merely exceeds _MAX_EXPAND_DEPTH.  A chain of
+    includes deeper than _MAX_EXPAND_DEPTH raises a distinct depth error, while
+    a diamond (the same file included twice by different branches) expands
+    normally because each path is popped before its sibling branch is read.
     A directive that cannot be expanded — missing target, non-regular target
     (a directory, FIFO, socket or device), path traversal, or an unresolvable
     path such as one containing an embedded null byte — raises ``RuntimeError``
@@ -135,78 +139,62 @@ def expand_snippets(text: str, base: Path | None = None) -> str:
     """
     if base is None:
         base = _repo_root() / "docs"
+    stack: list[Path] = []
 
-    def _replace(m: re.Match) -> str:
-        return _read_snippet(base, m.group(1))
+    def _expand(content: str) -> str:
+        def _replace(match: re.Match) -> str:
+            abs_path = _resolve_snippet_path(base, match.group(1))
+            if abs_path in stack:
+                chain = " -> ".join(str(path) for path in [*stack, abs_path])
+                raise RuntimeError(
+                    f"Snippet expansion cycle detected: the includes form a loop ({chain})"
+                )
+            if len(stack) >= _MAX_EXPAND_DEPTH:
+                raise RuntimeError(
+                    "Snippet expansion reached the maximum depth of "
+                    f"{_MAX_EXPAND_DEPTH} nested includes; the include chain is "
+                    "longer than the expansion limit "
+                    "(increase _MAX_EXPAND_DEPTH if it is legitimate)"
+                )
+            stack.append(abs_path)
+            try:
+                content, status = read_regular_file(abs_path)
+                if content is None:
+                    raise RuntimeError(status.detail)
+                return _expand(content)
+            finally:
+                stack.pop()
 
-    # Track every text produced so a repeat is unambiguous: a cycle returns to
-    # text already seen, whereas a chain that merely needs more passes than the
-    # limit has no repeat and gets its own error.
-    seen = {text}
-    for _ in range(_MAX_EXPAND_DEPTH):
-        expanded = _SNIPPET_RE.sub(_replace, text)
-        if _SNIPPET_RE.search(expanded) is None:
-            # Fully expanded (or there was nothing to expand).
-            return expanded
-        if expanded in seen:
-            raise RuntimeError(
-                "Snippet expansion cycle detected: a directive expanded to text "
-                "already seen, so the includes cannot terminate"
-            )
-        seen.add(expanded)
-        text = expanded
+        return _SNIPPET_RE.sub(_replace, content)
 
-    raise RuntimeError(
-        "Snippet expansion reached the maximum depth of "
-        f"{_MAX_EXPAND_DEPTH} passes without stabilising; the include chain is "
-        "longer than the expansion limit (increase _MAX_EXPAND_DEPTH if it is "
-        "legitimate)"
-    )
+    return _expand(text)
 
 
-def extract_mermaid_blocks(
-    md_path,
+def extract_mermaid_blocks_from_content(
+    content: str,
     *,
     do_expand_snippets: bool = True,
     snippet_base: Path | None = None,
 ) -> list[str]:
-    """Extract (and optionally expand) mermaid blocks from a Markdown file.
+    """Extract mermaid blocks from already-read, decoded *content*.
 
-    When *do_expand_snippets* is True (the default), the document is expanded in
-    a pre-pass before extraction, so every ``--8<-- "..."`` directive anywhere
-    in it — including top-level ones and those inside fences — is resolved
-    against the referenced ``.mmd`` file and the actual diagram source is
-    validated.  With ``do_expand_snippets`` False, directives are left intact
-    and returned as raw blocks.
-
-    That pre-pass also expands top-level snippet directives
-    (e.g. ``--8<-- "azure/diagrams/networking/decision-flow.mmd"`` inside a section
-    snippet file) before extracting mermaid blocks.  Expansion is strict: a
-    directive that cannot be resolved (missing or non-regular target, path
-    traversal, or an unresolvable path such as an embedded null byte) raises
-    ``RuntimeError`` here, so the document is never validated with an include
-    silently skipped.  Blocks are extracted from the fully expanded text, so a
-    second per-block expansion would be redundant.
+    This is the extraction half of :func:`extract_mermaid_blocks` without the
+    input read, so a caller that has already opened and validated the document
+    (the CLI work-list builder) does not read it twice.  The caller is
+    responsible for the regular-file and decoding checks; *content* must be
+    text, not bytes.
 
     *snippet_base* controls the root directory used to resolve snippet paths.
     It must match the ``base_path`` entry in the ``pymdownx.snippets``
-    configuration in mkdocs.yml.  When ``None`` it defaults to ``repo_root/docs``
-    (i.e. ``<repo>/docs/``), which is the value configured in this project.
-    Using the Markdown file's parent directory would be wrong: snippet files
-    live in ``docs/azure/files/<domain>/`` but diagram paths are authored relative to
-    ``docs/`` so that ``azure/diagrams/…`` resolves to ``docs/azure/diagrams/…``.
-
-    The input is opened once and the resulting descriptor is checked with
-    ``fstat``, so a directory, FIFO, socket or device is rejected with a
-    ``RuntimeError`` without being read and without blocking on a FIFO.
+    configuration in mkdocs.yml.  When ``None`` it defaults to
+    ``<repo>/docs/``, which is the value configured in this project.  Using
+    the Markdown file's parent directory would be wrong: snippet files live in
+    ``docs/azure/files/<domain>/`` but diagram paths are authored relative to
+    ``docs/`` so that ``azure/diagrams/…`` resolves to
+    ``docs/azure/diagrams/…``.
     """
-    content, status = read_regular_file(md_path)
-    if content is None:
-        raise RuntimeError(status.detail)
-
     if snippet_base is None:
         snippet_base = _repo_root() / "docs"
-
     if do_expand_snippets:
         # Pre-pass: expand file-level snippet includes (section snippets, etc.)
         # so that mermaid fences inside those included files are visible.
@@ -216,6 +204,46 @@ def extract_mermaid_blocks(
         # validated with an include silently skipped.
         content = expand_snippets(content, snippet_base)
     return _extract_from_text(content)
+
+
+def extract_mermaid_blocks(
+    md_path,
+    *,
+    do_expand_snippets: bool = True,
+    snippet_base: Path | None = None,
+) -> list[str]:
+    """Extract (and optionally expand) mermaid blocks from *md_path*.
+
+    When *do_expand_snippets* is True (the default), the document is expanded in
+    a pre-pass before extraction, so every ``--8<-- "..."`` directive anywhere
+    in it — including top-level ones and those inside fences — is resolved
+    against the referenced ``.mmd`` file and the actual diagram source is
+    validated.  With ``do_expand_snippets`` False, directives are left intact
+    and returned as raw blocks.
+
+    The file is opened once and the resulting descriptor is checked with
+    ``fstat`` before any bytes are read, so a directory, FIFO, socket or device
+    is rejected with a ``RuntimeError`` without being read and without blocking
+    on a FIFO.  Use :func:`extract_mermaid_blocks_from_content` when the
+    caller already has the decoded text.
+
+    *snippet_base* controls the root directory used to resolve snippet paths.
+    It must match the ``base_path`` entry in the ``pymdownx.snippets``
+    configuration in mkdocs.yml.  When ``None`` it defaults to
+    ``<repo>/docs/``, which is the value configured in this project.  Using
+    the Markdown file's parent directory would be wrong: snippet files live in
+    ``docs/azure/files/<domain>/`` but diagram paths are authored relative to
+    ``docs/`` so that ``azure/diagrams/…`` resolves to
+    ``docs/azure/diagrams/…``.
+    """
+    content, status = read_regular_file(md_path)
+    if content is None:
+        raise RuntimeError(status.detail)
+    return extract_mermaid_blocks_from_content(
+        content,
+        do_expand_snippets=do_expand_snippets,
+        snippet_base=snippet_base,
+    )
 
 
 def discover_files() -> tuple[list[str], list[str]]:

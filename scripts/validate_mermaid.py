@@ -24,6 +24,7 @@ from mermaid_discovery import (
     discover_files,
     expand_snippets,
     extract_mermaid_blocks,
+    extract_mermaid_blocks_from_content,
 )
 from mermaid_validation import (
     MIN_VALID_SVG_SIZE_BYTES,
@@ -32,7 +33,7 @@ from mermaid_validation import (
     _validate_mmd_file,
     validate_block,
 )
-from path_utils import regular_file_error
+from path_utils import read_regular_file
 
 # Names re-exported for backward compatibility with callers that imported them
 # from this module before the discovery/validation split.  This list is a ruff
@@ -121,35 +122,35 @@ def _discover_work_items(md_paths, repo_root):
     work_items = []
     for md_path in all_paths:
         path = Path(md_path)
-        # Guard every input before any suffix-specific work.  A directory or a
-        # dangling symlink named *.mmd must never reach read_text(), which would
-        # raise a raw OSError; a FIFO would block there with no timeout.  The
-        # message distinguishes a missing path from an existing non-regular one.
-        error = regular_file_error(path)
-        if error is not None:
-            print(f"Error: {error}", file=sys.stderr)
+        # Read each input once through a descriptor that fstat confirms is a
+        # regular file: a directory, FIFO, socket or device is rejected without
+        # blocking and the path cannot be swapped between a check and the read.
+        # The bytes are kept for the suffix-specific handling below, so a
+        # Markdown file is not opened a second time for extraction.
+        content, status = read_regular_file(path)
+        if content is None:
+            print(f"Error: {status.detail}", file=sys.stderr)
             return None
 
         if path.suffix == ".mmd":
             # Standalone .mmd file — validated directly, no extraction.
-            # Read the whole file content as the diagram source.
-            try:
-                diagram_src = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
-                print(f"Cannot read {md_path}: {exc}", file=sys.stderr)
-                return None
-            work_items.append((md_path, 1, diagram_src, True))
+            work_items.append((md_path, 1, content, True))
             continue
 
-        # Markdown file — extract (and expand snippets) then validate
-        resolved = path.resolve()
+        # Markdown file — extract (and expand snippets) from the content read
+        # above, so there is no second open and no stat-then-read window.
+        try:
+            resolved = path.resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"Error: cannot resolve {md_path}: {exc}", file=sys.stderr)
+            return None
         if not (resolved == repo_root or resolved.is_relative_to(repo_root)):
             print(f"Error: path outside repository root: {md_path}", file=sys.stderr)
             return None
         try:
-            blocks = extract_mermaid_blocks(md_path)
+            blocks = extract_mermaid_blocks_from_content(content)
         except RuntimeError as exc:
-            print(str(exc), file=sys.stderr)
+            print(f"Error: {exc}", file=sys.stderr)
             return None
         print(f"Found {len(blocks)} mermaid diagram(s) in {md_path}")
         if not blocks:
