@@ -256,14 +256,19 @@ class TestRunTupleNormalisation:
         with (
             patch("validate_mermaid._repo_root", return_value=tmp_path),
             patch(
-                "validate_mermaid.extract_mermaid_blocks",
+                "validate_mermaid.extract_mermaid_blocks_from_content",
                 return_value=["graph TD\n  A --> B\n"],
-            ),
+            ) as mock_extract,
             patch("validate_mermaid.validate_block", return_value=(True, "")) as mock_validate,
         ):
             result = validate_mermaid.run(([str(md)], [str(mmd)]))
 
         assert result == 0
+        # The Markdown document is extracted from the content that discovery
+        # already read, not through the file-opening helper.  Asserting the
+        # call target and its argument pins the real call path: patching the
+        # wrong helper would leave this assertion vacuous.
+        mock_extract.assert_called_once_with(md.read_text(encoding="utf-8"))
         # The standalone .mmd is validated through validate_block, one call per
         # diagram block (1 in md + 1 in .mmd).  _validate_mmd_file is no longer
         # the routing for .mmd files.

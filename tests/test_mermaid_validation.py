@@ -87,6 +87,7 @@ class TestMmdcNotFound:
     def test_main_exits_with_code_2_when_mmdc_missing(self):
         with (
             patch("validate_mermaid.shutil.which", return_value=None),
+            patch("validate_mermaid.sys.argv", ["validate_mermaid.py"]),
             pytest.raises(SystemExit) as exc_info,
         ):
             validate_mermaid.main()
@@ -95,6 +96,7 @@ class TestMmdcNotFound:
     def test_main_prints_error_to_stderr_when_mmdc_missing(self, capsys):
         with (
             patch("validate_mermaid.shutil.which", return_value=None),
+            patch("validate_mermaid.sys.argv", ["validate_mermaid.py"]),
             pytest.raises(SystemExit),
         ):
             validate_mermaid.main()
@@ -466,17 +468,21 @@ class TestRegularFileStatus:
 class TestInputGuardsRejectDirectories:
     """Directory inputs must be rejected by every input guard (AC-2, AC-3).
 
-    ``_discover_work_items`` and ``_validate_mmd_file`` must return None / 1
-    and print the friendly "not a regular file" message rather than a raw
+    ``_discover_work_items`` records the rejection as an input error (and keeps
+    collecting the other files) while ``_validate_mmd_file`` returns 1, and
+    both print the friendly "not a regular file" message rather than a raw
     OSError or a misleading "file not found".
     """
 
-    def test_discover_work_items_returns_none_for_a_directory(self, tmp_path, capsys):
+    def test_discover_work_items_records_a_directory_as_an_error(self, tmp_path):
         directory = tmp_path / "not-a-file.md"
         directory.mkdir()
-        assert validate_mermaid._discover_work_items([str(directory)], tmp_path) is None
-        captured = capsys.readouterr()
-        assert f"Error: not a regular file: {directory}" in captured.err
+        work_items, errors, empty_files = validate_mermaid._discover_work_items(
+            [str(directory)], tmp_path
+        )
+        assert work_items == []
+        assert errors == [f"not a regular file: {directory}"]
+        assert empty_files == []
 
     def test_validate_mmd_file_returns_1_for_a_directory(self, tmp_path, capsys):
         directory = tmp_path / "not-a-file.mmd"
@@ -536,8 +542,9 @@ class TestInputGuardsAcceptRegularFiles:
     def test_discover_work_items_returns_work_items_for_a_markdown_file(self, tmp_path):
         md = tmp_path / "page.md"
         md.write_text("```mermaid\ngraph TD\n  A --> B\n```\n", encoding="utf-8")
-        work_items = validate_mermaid._discover_work_items([str(md)], tmp_path)
-        assert work_items is not None
+        work_items, errors, empty_files = validate_mermaid._discover_work_items([str(md)], tmp_path)
+        assert errors == []
+        assert empty_files == []
         assert len(work_items) == 1
         source_path, index, diagram_src, is_mmd = work_items[0]
         assert source_path == str(md)
@@ -583,22 +590,28 @@ class TestInputGuardsRejectNonRegularMmdFiles:
             pytest.skip("os.mkfifo is unavailable on this platform")
         os.mkfifo(path)
 
-    def test_discover_work_items_returns_none_for_an_mmd_directory(self, tmp_path, capsys):
+    def test_discover_work_items_records_an_mmd_directory_as_an_error(self, tmp_path):
         directory = tmp_path / "not-a-file.mmd"
         directory.mkdir()
-        assert validate_mermaid._discover_work_items([str(directory)], tmp_path) is None
-        captured = capsys.readouterr()
-        assert f"Error: not a regular file: {directory}" in captured.err
+        work_items, errors, empty_files = validate_mermaid._discover_work_items(
+            [str(directory)], tmp_path
+        )
+        assert work_items == []
+        assert errors == [f"not a regular file: {directory}"]
+        assert empty_files == []
 
-    def test_discover_work_items_returns_none_for_a_dangling_mmd_symlink(self, tmp_path, capsys):
+    def test_discover_work_items_records_a_dangling_mmd_symlink_as_an_error(self, tmp_path):
         link = tmp_path / "dangling.mmd"
         try:
             os.symlink(tmp_path / "missing.mmd", link)
         except (OSError, NotImplementedError) as exc:
             pytest.skip(f"symlinks unavailable: {exc}")
-        assert validate_mermaid._discover_work_items([str(link)], tmp_path) is None
-        captured = capsys.readouterr()
-        assert f"Error: file not found: {link}" in captured.err
+        work_items, errors, empty_files = validate_mermaid._discover_work_items(
+            [str(link)], tmp_path
+        )
+        assert work_items == []
+        assert errors == [f"file not found: {link}"]
+        assert empty_files == []
 
     def test_run_returns_1_for_an_mmd_directory(self, tmp_path, capsys):
         directory = tmp_path / "not-a-file.mmd"
@@ -617,13 +630,15 @@ class TestInputGuardsRejectNonRegularMmdFiles:
         captured = capsys.readouterr()
         assert f"Error: file not found: {link}" in captured.err
 
-    def test_discover_work_items_does_not_block_on_a_fifo_mmd(self, tmp_path, capsys):
+    def test_discover_work_items_does_not_block_on_a_fifo_mmd(self, tmp_path):
         fifo = tmp_path / "blocked.mmd"
         self._make_fifo(fifo)
-        result = _call_with_deadline(validate_mermaid._discover_work_items, [str(fifo)], tmp_path)
-        assert result is None
-        captured = capsys.readouterr()
-        assert f"Error: not a regular file: {fifo}" in captured.err
+        work_items, errors, empty_files = _call_with_deadline(
+            validate_mermaid._discover_work_items, [str(fifo)], tmp_path
+        )
+        assert work_items == []
+        assert errors == [f"not a regular file: {fifo}"]
+        assert empty_files == []
 
     def test_validate_mmd_file_does_not_block_on_a_fifo(self, tmp_path, capsys):
         fifo = tmp_path / "blocked.mmd"
@@ -661,15 +676,18 @@ class TestInputGuardsRejectNonRegularMmdFiles:
         captured = capsys.readouterr()
         assert f"Error: not a regular file: {fifo}" in captured.err
 
-    def test_discover_work_items_returns_none_for_a_device(self, tmp_path, capsys):
+    def test_discover_work_items_records_a_device_as_an_error(self, tmp_path):
         device = Path("/dev/null")
         if not device.exists():
             pytest.skip("/dev/null is not available")
         # repo_root="/" puts the device inside the root so the test reaches the
         # regular-file guard instead of the out-of-repo containment check.
-        assert validate_mermaid._discover_work_items([str(device)], Path("/")) is None
-        captured = capsys.readouterr()
-        assert f"Error: not a regular file: {device}" in captured.err
+        work_items, errors, empty_files = validate_mermaid._discover_work_items(
+            [str(device)], Path("/")
+        )
+        assert work_items == []
+        assert errors == [f"not a regular file: {device}"]
+        assert empty_files == []
 
 
 _ONE_BLOCK = ["graph TD\n  A --> B\n"]
@@ -977,6 +995,70 @@ class TestParseArgs:
     def test_parse_args_exits_2_when_no_positional_argument(self):
         """This behavior no longer applies: parse_args() accepts zero arguments (nargs='*')."""
         pass
+
+    def test_parse_args_declares_discover_mmd(self):
+        argv = ["validate_mermaid.py", "--discover-mmd"]
+        with patch("validate_mermaid.sys.argv", argv):
+            args = validate_mermaid.parse_args()
+        assert args.discover_mmd is True
+        assert args.discover_md is False
+
+    def test_parse_args_declares_discover_md(self):
+        argv = ["validate_mermaid.py", "--discover-md"]
+        with patch("validate_mermaid.sys.argv", argv):
+            args = validate_mermaid.parse_args()
+        assert args.discover_md is True
+        assert args.discover_mmd is False
+
+    def test_help_lists_discover_mmd(self, capsys):
+        """The flag is part of the documented CLI surface and appears in --help."""
+        with (
+            patch("validate_mermaid.sys.argv", ["validate_mermaid.py", "--help"]),
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            validate_mermaid.parse_args()
+        assert exc_info.value.code == 0
+        assert "--discover-mmd" in capsys.readouterr().out
+
+    def test_parse_args_has_a_docstring(self):
+        """The public parser documents its arguments and return value."""
+        assert validate_mermaid.parse_args.__doc__
+
+    def test_main_routes_discovery_flags_through_parse_args(self, capsys):
+        """main() must honour the flag returned by parse_args, not sys.argv."""
+        from types import SimpleNamespace
+
+        namespace = SimpleNamespace(
+            md_files=[], discover_md=False, discover_mmd=True, max_workers=None
+        )
+        with (
+            patch("validate_mermaid.parse_args", return_value=namespace),
+            patch("validate_mermaid.discover_files", return_value=(["docs/a.md"], ["docs/a.mmd"])),
+            patch("validate_mermaid.shutil.which", return_value=None) as mock_which,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            validate_mermaid.main()
+        assert exc_info.value.code == 0
+        assert capsys.readouterr().out == "docs/a.mmd\n"
+        mock_which.assert_not_called()
+
+    def test_main_discover_md_prints_only_markdown_files(self, capsys):
+        """The Makefile's --discover-md path prints Markdown and nothing else."""
+        from types import SimpleNamespace
+
+        namespace = SimpleNamespace(
+            md_files=[], discover_md=True, discover_mmd=False, max_workers=None
+        )
+        with (
+            patch("validate_mermaid.parse_args", return_value=namespace),
+            patch("validate_mermaid.discover_files", return_value=(["docs/a.md"], ["docs/a.mmd"])),
+            patch("validate_mermaid.shutil.which", return_value=None) as mock_which,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            validate_mermaid.main()
+        assert exc_info.value.code == 0
+        assert capsys.readouterr().out == "docs/a.md\n"
+        mock_which.assert_not_called()
 
 
 class TestMainHappyPath:
@@ -2083,6 +2165,8 @@ class TestMainEntryPoint:
             pytest.raises(SystemExit) as exc_info,
         ):
             mock_parse.return_value.md_files = []
+            mock_parse.return_value.discover_md = False
+            mock_parse.return_value.discover_mmd = False
             validate_mermaid.main()
         assert exc_info.value.code == 0
 
@@ -2096,6 +2180,8 @@ class TestMainEntryPoint:
             pytest.raises(SystemExit),
         ):
             mock_parse.return_value.md_files = []
+            mock_parse.return_value.discover_md = False
+            mock_parse.return_value.discover_mmd = False
             mock_discover.return_value = ([], [])
             validate_mermaid.main()
         mock_discover.assert_called_once()
@@ -2425,3 +2511,106 @@ class TestFailureAggregation:
         captured = capsys.readouterr()
         assert "Diagram: FAIL" in captured.out
         assert "render error" in captured.out
+        # The standalone diagram result must identify its source file.
+        assert f"Validating standalone diagram: {mmd_file}" in captured.out
+
+    def test_valid_standalone_mmd_file_prints_its_source_path(self, tmp_path, capsys):
+        """The passing standalone .mmd result also names the file it came from."""
+        import validate_mermaid
+
+        mmd_file = tmp_path / "flow.mmd"
+        mmd_file.write_text("flowchart LR\n  A-->B\n", encoding="utf-8")
+
+        with (
+            patch("validate_mermaid.validate_block", return_value=(True, "")),
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+        ):
+            result = validate_mermaid.run([str(mmd_file)])
+
+        assert result == 0
+        captured = capsys.readouterr()
+        assert f"Validating standalone diagram: {mmd_file}" in captured.out
+        assert "Diagram: PASS" in captured.out
+
+
+class TestRunContinuesAfterUnusableInput:
+    """A bad input must not abort the run before the results phase."""
+
+    def test_valid_file_is_validated_when_another_input_is_missing(self, tmp_path, capsys):
+        """A missing input is one error, not a reason to skip every other file."""
+        good = tmp_path / "good.md"
+        good.write_text("```mermaid\ngraph TD\n  A --> B\n```\n", encoding="utf-8")
+        missing = tmp_path / "missing.mmd"
+
+        with (
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+            patch("validate_mermaid.validate_block", return_value=(True, "")) as mock_validate,
+        ):
+            result = validate_mermaid.run([str(good), str(missing)])
+
+        captured = capsys.readouterr()
+        assert result == 1
+        # The valid diagram was validated and rendered, not silently skipped,
+        # and the summary line arrived (regression: discovery aborted before
+        # the results phase, so only the "Found ..." headers were printed).
+        assert "Diagram 1: PASS" in captured.out
+        assert str(good) in captured.out
+        assert "All 1 diagram(s) passed." in captured.out
+        # The unusable input is reported after the results and fails the run.
+        assert "1 input error(s)" in captured.err
+        assert f"Error: file not found: {missing}" in captured.err
+        mock_validate.assert_called_once()
+
+    def test_valid_file_is_validated_when_another_input_is_a_directory(self, tmp_path, capsys):
+        good = tmp_path / "good.md"
+        good.write_text("```mermaid\ngraph TD\n  A --> B\n```\n", encoding="utf-8")
+        bad_dir = tmp_path / "not-a-file.md"
+        bad_dir.mkdir()
+
+        with (
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+            patch("validate_mermaid.validate_block", return_value=(True, "")),
+        ):
+            result = validate_mermaid.run([str(good), str(bad_dir)])
+
+        captured = capsys.readouterr()
+        assert result == 1
+        assert "Diagram 1: PASS" in captured.out
+        assert f"Error: not a regular file: {bad_dir}" in captured.err
+
+    def test_broken_snippet_include_does_not_block_other_files(self, tmp_path, capsys):
+        """A document whose snippet include is missing is skipped, not fatal."""
+        good = tmp_path / "good.md"
+        good.write_text("```mermaid\ngraph TD\n  A --> B\n```\n", encoding="utf-8")
+        broken = tmp_path / "broken.md"
+        broken.write_text(
+            '--8<-- "missing/diagram.mmd"\n\n```mermaid\ngraph TD\n  C --> D\n```\n',
+            encoding="utf-8",
+        )
+
+        with (
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+            patch("validate_mermaid.validate_block", return_value=(True, "")),
+        ):
+            result = validate_mermaid.run([str(good), str(broken)])
+
+        captured = capsys.readouterr()
+        assert result == 1
+        assert "Diagram 1: PASS" in captured.out
+        assert str(good) in captured.out
+        assert "1 input error(s)" in captured.err
+        assert "missing/diagram.mmd" in captured.err
+
+    def test_file_header_is_printed_once(self, tmp_path, capsys):
+        """The 'Found N mermaid diagram(s)' header must not be printed twice."""
+        md = tmp_path / "page.md"
+        md.write_text("```mermaid\ngraph TD\n  A --> B\n```\n", encoding="utf-8")
+
+        with (
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+            patch("validate_mermaid.validate_block", return_value=(True, "")),
+        ):
+            validate_mermaid.run([str(md)])
+
+        captured = capsys.readouterr()
+        assert captured.out.count("Found 1 mermaid diagram(s) in") == 1

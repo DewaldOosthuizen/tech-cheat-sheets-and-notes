@@ -58,6 +58,21 @@ __all__ = [
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse the command line.
+
+    Returns an ``argparse.Namespace`` with:
+
+    ``md_files``
+        Positional Markdown/.mmd paths.  Empty when omitted, which makes
+        ``main()`` discover files under docs/ using the canonical rules.
+    ``discover_md`` / ``discover_mmd``
+        Print the discovered file list (Markdown or standalone .mmd) and exit
+        without validating.  These are the flags the Makefile uses to populate
+        its file variables.
+    ``max_workers``
+        Optional worker-count override; ``None`` means use
+        ``MERMYDRID_MAX_WORKERS`` (default 4).
+    """
     parser = argparse.ArgumentParser(
         description=(
             "Validate fenced Mermaid blocks in Markdown files, or standalone .mmd "
@@ -80,6 +95,12 @@ def parse_args() -> argparse.Namespace:
         "Used by the Makefile to populate MD_FILES_VALIDATE.",
     )
     parser.add_argument(
+        "--discover-mmd",
+        action="store_true",
+        help="Print the discovered standalone .mmd files (one per line) and exit. "
+        "Used by the Makefile to populate MMD_FILES_VALIDATE.",
+    )
+    parser.add_argument(
         "--max-workers",
         type=int,
         default=None,
@@ -98,7 +119,8 @@ def _discover_work_items(md_paths, repo_root):
     ``discover_files()`` — ``(md_files, mmd_files)``.  When a tuple is
     supplied the two lists are concatenated before discovery.
 
-    Returns a list of work items, where each work item is a tuple::
+    Returns a ``(work_items, errors, empty_files)`` tuple, where *work_items*
+    is a list of tuples::
 
         (source_path, diagram_index, diagram_src, is_mmd)
 
@@ -107,10 +129,13 @@ def _discover_work_items(md_paths, repo_root):
     *diagram_src* is the diagram source (for .mmd files the whole file content).
     *is_mmd* is True for standalone .mmd files.
 
-    Print per-file headers and WARNINGs to stdout / stderr as in the serial
-    version.  Returns None if a fatal error occurred (file not found, non-regular input
-    such as a directory or FIFO, path outside repository root, or extraction
-    error).
+    *errors* holds one message per input that could not be used and
+    *empty_files* lists Markdown inputs that contain no Mermaid block (not an
+    error).  Inputs that cannot be used are recorded and skipped instead of
+    aborting the run: a missing file, a non-regular input (a directory, FIFO,
+    socket or device), a path outside the repository root, or a document whose
+    snippet expansion fails.  Valid files are still collected and validated;
+    ``run()`` reports the errors and exits non-zero.
     """
     # Normalise the discover_files() 2-tuple back to a flat list.
     if isinstance(md_paths, tuple):
@@ -119,7 +144,10 @@ def _discover_work_items(md_paths, repo_root):
     else:
         all_paths = md_paths
 
-    work_items = []
+    work_items: list[tuple[str, int, str, bool]] = []
+    errors: list[str] = []
+    empty_files: list[str] = []
+
     for md_path in all_paths:
         path = Path(md_path)
         # Every input — Markdown and standalone .mmd — follows the same guard:
@@ -129,14 +157,15 @@ def _discover_work_items(md_paths, repo_root):
         # out-of-repo file is never loaded into memory, however large it is.
         resolved, error = resolve_regular_file_inside_repo(path, repo_root)
         if resolved is None:
-            print(f"Error: {error}", file=sys.stderr)
-            return None
+            # A rejected input always carries a human-readable reason.
+            errors.append(error or f"cannot use {path}")
+            continue
         content, status = read_regular_file(resolved)
         if content is None:
             # Replaced between the check and the read; the descriptor guard
             # caught it.
-            print(f"Error: {status.detail}", file=sys.stderr)
-            return None
+            errors.append(status.detail or f"cannot read {resolved}")
+            continue
 
         if path.suffix == ".mmd":
             # Standalone .mmd file — validated directly, no extraction.  It
@@ -150,15 +179,17 @@ def _discover_work_items(md_paths, repo_root):
         try:
             blocks = extract_mermaid_blocks_from_content(content)
         except RuntimeError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return None
-        print(f"Found {len(blocks)} mermaid diagram(s) in {md_path}")
+            # The document (or one of its snippet includes) cannot be expanded
+            # or read, so no block of it is validated.  Record the input error
+            # and keep going with the remaining files.
+            errors.append(str(exc))
+            continue
         if not blocks:
-            print("WARNING: no mermaid blocks found — check fence syntax.", file=sys.stderr)
+            empty_files.append(md_path)
             continue
         for i, block in enumerate(blocks, start=1):
             work_items.append((md_path, i, block, False))
-    return work_items
+    return work_items, errors, empty_files
 
 
 def _worker_limit() -> int:
@@ -207,17 +238,22 @@ def _validate_work_items(work_items, worker_limit: int) -> list:
     return results
 
 
-def _render_output(work_items, results) -> int:
+def _render_output(work_items, results, empty_files: list[str] | None = None) -> int:
     """Render the validation results back in original order.
 
     *work_items* is a list of ``(source_path, diagram_index, diagram_src, is_mmd)``
     tuples.  *results* is the parallel list of ``(source_path, diagram_index, ok,
-    stderr, is_mmd)`` tuples.  Prints per-file headers, diagram PASS/FAIL lines,
-    and per-file summaries to stdout / WARNING to stderr.
+    stderr, is_mmd)`` tuples.  *empty_files* lists Markdown inputs with no
+    Mermaid block; they render a header without any diagram lines.  Prints
+    per-file headers, diagram PASS/FAIL lines, and per-file summaries to stdout
+    / WARNING to stderr.  Each file header is printed here and nowhere else.
 
     Returns the overall failure count (0 = all pass).
     """
     overall_failed = 0
+    for path in empty_files or []:
+        print(f"Found 0 mermaid diagram(s) in {path}")
+        print("WARNING: no mermaid blocks found — check fence syntax.", file=sys.stderr)
     i = 0
     while i < len(work_items):
         source_path, _diagram_index, _diagram_src, is_mmd = work_items[i]
@@ -231,8 +267,11 @@ def _render_output(work_items, results) -> int:
         num_blocks = len(group_work_items)
 
         if is_mmd:
-            # Standalone .mmd file — validated directly, no extraction.
-            # The file content was read during discovery.
+            # Standalone .mmd file — validated directly, no extraction.  The
+            # file content was read during discovery.  The source path is
+            # printed so a failing diagram can be traced to its file, matching
+            # the serial `_validate_mmd_file` output.
+            print(f"Validating standalone diagram: {source_path}")
             ok = group_results[0][2]
             if ok:
                 print("  Diagram: PASS")
@@ -266,11 +305,16 @@ def _render_output(work_items, results) -> int:
 
 
 def run(md_paths: list[str] | tuple[list[str], list[str]], worker_limit: int | None = None) -> int:
-    """Orchestrate extraction and validation. Returns exit code (0/1/2).
+    """Orchestrate extraction and validation. Returns the exit code (0 or 1).
 
     *md_paths* may be a flat list of file paths, or the 2-tuple returned by
     ``discover_files()`` — ``(md_files, mmd_files)``.  When a tuple is
     supplied the two lists are concatenated before validation.
+
+    Every input that can be used is validated even when another input is
+    missing, non-regular, or outside the repository root: such inputs are
+    reported as errors, which force a non-zero exit code alongside any
+    diagram failures.
 
     Validation is performed concurrently with a bounded thread pool, and the
     results are rendered back in the original (file, diagram) order.
@@ -279,20 +323,27 @@ def run(md_paths: list[str] | tuple[list[str], list[str]], worker_limit: int | N
         worker_limit = _worker_limit()
 
     repo_root = _repo_root()
-    overall_failed = 0
 
-    # Phase 1: discover / normalise into a flat, ordered work list.
-    # Standalone .mmd files are validated directly; Markdown files are split
-    # into one work item per extracted diagram block.
-    work_items = _discover_work_items(md_paths, repo_root)
-    if work_items is None:
-        return 1
+    # Phase 1: discover / normalise into a flat, ordered work list.  Inputs
+    # that cannot be used are recorded in *errors* and skipped, so valid files
+    # are still validated and reported; the summary below turns the errors
+    # into a non-zero exit code.
+    work_items, errors, empty_files = _discover_work_items(md_paths, repo_root)
 
     # Phase 2: validate every work item concurrently.
     results = _validate_work_items(work_items, worker_limit)
 
     # Phase 3: render results back in original order.
-    overall_failed = _render_output(work_items, results)
+    overall_failed = _render_output(work_items, results, empty_files)
+
+    if errors:
+        # Flush results first so the error summary follows them even when
+        # stdout is block-buffered (piped to a log or CI collector).
+        sys.stdout.flush()
+        print(f"\n{len(errors)} input error(s):", file=sys.stderr)
+        for error in errors:
+            print(f"  Error: {error}", file=sys.stderr)
+        overall_failed += len(errors)
 
     return 1 if overall_failed else 0
 
@@ -301,12 +352,13 @@ def main():
     # Discovery-only mode: print discovered file lists and exit.
     # These flags are used by the Makefile ($(shell ...)) so the script is
     # the single source of truth for file discovery.  mmdc is not needed here.
-    if "--discover-md" in sys.argv or "--discover-mmd" in sys.argv:
+    args = parse_args()
+    if args.discover_md or args.discover_mmd:
         md_files, mmd_files = discover_files()
-        if "--discover-md" in sys.argv:
+        if args.discover_md:
             for f in md_files:
                 print(f)
-        if "--discover-mmd" in sys.argv:
+        if args.discover_mmd:
             for f in mmd_files:
                 print(f)
         sys.exit(0)
@@ -319,7 +371,6 @@ def main():
         )
         sys.exit(2)
 
-    args = parse_args()
     if not args.md_files:
         md_list, mmd_list = discover_files()
         args.md_files = md_list + mmd_list
