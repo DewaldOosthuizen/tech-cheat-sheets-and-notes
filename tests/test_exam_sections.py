@@ -277,15 +277,18 @@ class TestExpandSnippetsRecursive:
             "validate_mermaid must define _MAX_EXPAND_DEPTH"
         )
 
-    def test_expand_snippets_has_loop(self) -> None:
-        import inspect
+    def test_expand_snippets_cycle_is_reported_by_path_not_text(self, tmp_path):
+        """A newline-terminated cycle is a cycle, not a depth-limit error.
 
+        The old whole-text comparison saw one extra newline per pass and reported
+        the include chain as deeper than the limit, even though it never terminates.
+        """
+        (tmp_path / "a.md").write_text('--8<-- "b.md"\n', encoding="utf-8")
+        (tmp_path / "b.md").write_text('--8<-- "a.md"\n', encoding="utf-8")
         import validate_mermaid
 
-        src = inspect.getsource(validate_mermaid.expand_snippets)
-        assert "for _ in range(_MAX_EXPAND_DEPTH)" in src, (
-            "expand_snippets missing depth-limited loop"
-        )
+        with pytest.raises(RuntimeError, match="cycle detected"):
+            validate_mermaid.expand_snippets('--8<-- "a.md"', tmp_path)
 
     def test_expand_snippets_stabilizes(self) -> None:
         """A snippet that references another snippet is fully expanded."""
@@ -303,13 +306,68 @@ class TestExpandSnippetsRecursive:
             result = expand_snippets('--8<-- "outer.md"', base=base)
             assert result == "INNER CONTENT", f"Recursive expansion failed; got: {result!r}"
 
-    def test_expand_snippets_missing_file_left_unexpanded(self) -> None:
-        """Missing snippet references are left as-is (not raised as error)."""
+    def test_expand_snippets_missing_file_raises(self) -> None:
+        """Missing snippet references raise instead of being silently skipped."""
         import validate_mermaid
 
         original = '--8<-- "nonexistent/file.md"'
-        result = validate_mermaid.expand_snippets(original)
-        assert result == original
+        with pytest.raises(RuntimeError, match="file not found"):
+            validate_mermaid.expand_snippets(original)
+
+    def test_expand_snippets_leaves_nested_example_fence_untouched(self) -> None:
+        """A directive nested inside a ```text example fence is not expanded.
+
+        This is the CONTRIBUTING.md pattern: a ```text fence containing a
+        ```mermaid block with a literal directive.  The whole thing must pass
+        through unchanged because the outer fence is opaque and the inner
+        mermaid fence is content, not a real diagram source.
+        """
+        import validate_mermaid
+
+        nested_example = (
+            "```text\n"
+            "```mermaid\n"
+            '--8<-- "azure/diagrams/<section>/<slug>.mmd"\n'
+            "``` (closing backticks)\n"
+            "```\n"
+        )
+        assert validate_mermaid.expand_snippets(nested_example) == nested_example
+
+    def test_expand_snippets_leaves_indented_example_fence_untouched(self) -> None:
+        """A directive inside an indented (4-space) fence is not expanded.
+
+        This is the AGENTS.md pattern: a documentation example indented by four
+        spaces.  Indented fences are indented code blocks, not fenced blocks,
+        so they are left alone.
+        """
+        import validate_mermaid
+
+        # The example must retain its 4-space indentation so the fence is not
+        # at column 0.  Do NOT use textwrap.dedent here.
+        indented_example = (
+            '    ```mermaid\n    --8<-- "azure/diagrams/<section>/<slug>.mmd"\n    ```\n'
+        )
+        assert validate_mermaid.expand_snippets(indented_example) == indented_example
+
+    def test_extraction_ignores_indented_example_fence(self) -> None:
+        """An indented mermaid fence must not be extracted as a diagram."""
+        from mermaid_discovery import extract_mermaid_blocks_from_content
+
+        indented_example = (
+            '    ```mermaid\n    --8<-- "azure/diagrams/<section>/<slug>.mmd"\n    ```\n'
+        )
+        blocks = extract_mermaid_blocks_from_content(indented_example)
+        assert blocks == []
+
+    def test_real_mermaid_fence_body_is_still_expanded(self, tmp_path) -> None:
+        """A real mermaid fence whose body is a single directive is expanded."""
+        import validate_mermaid
+
+        (tmp_path / "flow.mmd").write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        document = '```mermaid\n--8<-- "flow.mmd"\n```\n'
+        result = validate_mermaid.expand_snippets(document, base=tmp_path)
+        assert "A --> B" in result
+        assert "--8<--" not in result
 
 
 # ── Issue 5: Makefile glob-based MD_FILES_VALIDATE ────────────────────────────

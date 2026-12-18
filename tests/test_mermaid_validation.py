@@ -1,7 +1,20 @@
-"""Tests for error handling and exit-code reporting in validate_mermaid.py."""
+"""Tests for the Mermaid validator: error handling, exit codes and input guards.
 
+Covers error handling and exit-code reporting in ``validate_mermaid.py``, the
+pathlib input guards (directories, dangling symlinks and FIFOs must be rejected
+before anything is read), ``path_utils.is_regular_file`` semantics, and the
+mmdc output cleanup and degenerate-SVG messages in ``mermaid_validation.py``.
+"""
+
+import os
 import re
 import shutil
+import subprocess
+import tempfile
+import threading
+import uuid
+from functools import partial
+from pathlib import Path
 from unittest.mock import patch
 
 import mermaid_discovery
@@ -9,9 +22,99 @@ import mermaid_validation
 import pytest
 import validate_mermaid
 from conftest import REPO_ROOT
+from path_utils import (
+    RegularFileReason,
+    RegularFileStatus,
+    check_regular_file,
+    is_regular_file,
+    read_regular_file,
+    regular_file_error,
+)
 
 MAKEFILE = REPO_ROOT / "Makefile"
 RELEASE_YML = REPO_ROOT / ".github" / "workflows" / "release.yml"
+
+# A Puppeteer config path that is guaranteed not to exist.  Tests that mock the
+# config as absent now point the module global at a real missing path so the
+# shared regular-file guard runs instead of a stubbed .exists() return value.
+_MISSING_CONFIG = Path(tempfile.gettempdir()) / f"puppeteer-config-missing-{uuid.uuid4().hex}.json"
+
+# A valid SVG is above MIN_VALID_SVG_SIZE_BYTES (100) but not so large that
+# assertions on its size become brittle.
+SVG_BYTES = b"<svg>" + b"x" * 200 + b"</svg>"
+
+
+def _write_svg_and_succeed(
+    cmd,
+    artefacts: list[Path] | None = None,
+    *,
+    symlink_name: str | None = None,
+    **_kwargs: object,
+) -> subprocess.CompletedProcess:
+    """Successful ``mmdc`` stub: write a valid SVG at the generated output path.
+
+    The output path is derived from the ``--input`` argument, so the helper
+    works no matter where the caller places its temporary files.  With
+    ``artefacts`` the generated paths are recorded so the caller can assert
+    cleanup; with ``symlink_name`` the output path becomes a symlink to a file
+    of that name instead of a regular file.  Extra keyword arguments (the
+    ``subprocess.run`` options) are accepted and ignored.
+    """
+    out_path = Path(cmd[cmd.index("--input") + 1]).with_suffix(".svg")
+    if symlink_name is None:
+        out_path.write_bytes(SVG_BYTES)
+        if artefacts is not None:
+            artefacts.append(out_path)
+    else:
+        target = out_path.with_name(symlink_name)
+        target.write_bytes(SVG_BYTES)
+        out_path.symlink_to(target)
+        if artefacts is not None:
+            artefacts.extend([out_path, target])
+    return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+
+def _outside_repo_root_path(tmp_path: Path, suffix: str) -> Path:
+    """Return a path next to *tmp_path* that lies outside the repository root.
+
+    pytest's basetemp is normally outside the checkout; if a CI config moves
+    it inside, the case is skipped rather than silently testing the wrong
+    repository-root policy.
+    """
+    parent = tmp_path.parent
+    if parent == REPO_ROOT or parent.is_relative_to(REPO_ROOT):
+        pytest.skip("pytest basetemp is inside the repository root")
+    return parent / f"outside-{uuid.uuid4().hex}{suffix}"
+
+
+def _call_with_deadline(func, *args, deadline: float = 5.0, **kwargs):
+    """Run *func* in a daemon thread with a wall-clock deadline.
+
+    A FIFO input must be rejected before it is opened; if it is not, the read
+    blocks forever.  Waiting on a thread with a deadline turns that hang into a
+    clear test failure instead of a stuck CI job.
+    """
+    result: object = None
+    error: BaseException | None = None
+
+    def _runner() -> None:
+        nonlocal result, error
+        try:
+            result = func(*args, **kwargs)
+        except BaseException as exc:
+            error = exc
+
+    thread = threading.Thread(target=_runner, daemon=True)
+    thread.start()
+    thread.join(deadline)
+    if thread.is_alive():
+        pytest.fail(
+            f"call blocked for {deadline}s — the input guard must reject "
+            "non-regular files before reading them"
+        )
+    if error is not None:
+        raise error
+    return result
 
 
 class TestMmdcNotFound:
@@ -20,6 +123,7 @@ class TestMmdcNotFound:
     def test_main_exits_with_code_2_when_mmdc_missing(self):
         with (
             patch("validate_mermaid.shutil.which", return_value=None),
+            patch("validate_mermaid.sys.argv", ["validate_mermaid.py"]),
             pytest.raises(SystemExit) as exc_info,
         ):
             validate_mermaid.main()
@@ -28,6 +132,7 @@ class TestMmdcNotFound:
     def test_main_prints_error_to_stderr_when_mmdc_missing(self, capsys):
         with (
             patch("validate_mermaid.shutil.which", return_value=None),
+            patch("validate_mermaid.sys.argv", ["validate_mermaid.py"]),
             pytest.raises(SystemExit),
         ):
             validate_mermaid.main()
@@ -87,11 +192,31 @@ class TestMainFileNotFound:
         result = validate_mermaid.run(["/nonexistent/path.md"])
         assert result == 1
 
-    def test_run_prints_error_to_stderr_when_file_missing(self, capsys):
-        validate_mermaid.run(["/nonexistent/path.md"])
+    def test_run_prints_error_to_stderr_when_file_missing(self, tmp_path, capsys):
+        # The repo root is patched to tmp_path so the missing path is inside
+        # it; an out-of-repo path is now rejected before the read with a
+        # different message (see TestOutOfRepoMarkdownRejectedBeforeReading).
+        missing = tmp_path / "missing.md"
+        with patch("validate_mermaid._repo_root", return_value=tmp_path):
+            validate_mermaid.run([str(missing)])
         captured = capsys.readouterr()
         assert "file not found" in captured.err
-        assert "/nonexistent/path.md" in captured.err
+        assert str(missing) in captured.err
+
+    def test_run_reports_file_not_found_for_a_missing_path_outside_the_repo_root(
+        self, tmp_path, capsys
+    ):
+        """A nonexistent path outside the root is missing, not out-of-repo.
+
+        Regression: the containment check ran before the regular-file check,
+        so this was reported as "path outside repository root" instead of
+        "file not found".
+        """
+        missing = _outside_repo_root_path(tmp_path, ".md")
+        assert validate_mermaid.run([str(missing)]) == 1
+        captured = capsys.readouterr()
+        assert f"Error: file not found: {missing}" in captured.err
+        assert "outside repository root" not in captured.err
 
 
 class TestExtractMermaidBlocks:
@@ -146,15 +271,17 @@ class TestPathlibRefactor:
         assert "os.path.exists" not in src, "_run_mmdc must not use os.path.exists"
         assert "unlink(missing_ok=True)" in src
 
-    def test_discover_work_items_uses_pathlib_is_file(self):
-        """File existence checks must use Path.is_file(), not os.path.isfile()."""
+    def test_discover_work_items_uses_the_regular_file_helper(self):
+        """_discover_work_items must read inputs through the atomic descriptor helper."""
         import inspect
 
         import validate_mermaid as vm
 
         src = inspect.getsource(vm._discover_work_items)
         assert "os.path.isfile" not in src, "_discover_work_items must not use os.path.isfile"
-        assert ".is_file()" in src
+        assert "read_regular_file(" in src
+        assert "regular_file_error(" not in src
+        assert ".read_text(" not in src, "_discover_work_items must not read_text after a check"
 
     def test_import_os_present_in_validation_module(self):
         """mermaid_validation must import os (needed for os.environ.get in PUPPETEER_CONFIG)."""
@@ -181,6 +308,422 @@ class TestPathlibRefactor:
         src = inspect.getsource(mermaid_validation._run_mmdc)
         assert '.replace(".mmd"' not in src, "must not use string.replace for suffix"
         assert "with_suffix" in src
+
+
+class TestPathUtils:
+    """Semantics of the single pathlib existence predicate (AC-2, AC-3)."""
+
+    def test_returns_true_for_a_regular_file(self, tmp_path):
+        regular = tmp_path / "diagram.mmd"
+        regular.write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        assert is_regular_file(regular) is True
+
+    def test_returns_true_for_a_string_path(self, tmp_path):
+        regular = tmp_path / "diagram.mmd"
+        regular.write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        assert is_regular_file(str(regular)) is True
+
+    def test_returns_false_for_a_missing_path(self, tmp_path):
+        assert is_regular_file(tmp_path / "does-not-exist.mmd") is False
+
+    def test_returns_false_for_an_empty_directory(self, tmp_path):
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        assert is_regular_file(empty) is False
+
+    def test_returns_false_for_a_non_empty_directory(self, tmp_path):
+        """A directory must never be accepted as a file (the AC-3 guard)."""
+        directory = tmp_path / "diagrams"
+        directory.mkdir()
+        (directory / "one.mmd").write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        assert is_regular_file(directory) is False
+
+    def test_returns_true_for_a_symlink_to_a_regular_file(self, tmp_path):
+        target = tmp_path / "target.mmd"
+        target.write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        link = tmp_path / "link.mmd"
+        try:
+            os.symlink(target, link)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+        assert is_regular_file(link) is True
+
+    def test_returns_false_for_a_broken_symlink(self, tmp_path):
+        link = tmp_path / "broken.mmd"
+        try:
+            os.symlink(tmp_path / "missing.mmd", link)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+        assert is_regular_file(link) is False
+
+    def test_read_regular_file_returns_the_text(self, tmp_path):
+        regular = tmp_path / "diagram.mmd"
+        regular.write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        content, status = read_regular_file(regular)
+        assert content == "graph TD\n  A --> B\n"
+        assert status.reason is RegularFileReason.OK
+
+    def test_read_regular_file_rejects_a_fifo_without_blocking(self, tmp_path):
+        fifo = tmp_path / "pipe.mmd"
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("os.mkfifo is unavailable on this platform")
+        os.mkfifo(fifo)
+        content, status = _call_with_deadline(read_regular_file, fifo)
+        assert content is None
+        assert status.reason is RegularFileReason.NOT_REGULAR
+        assert "not a regular file" in status.detail
+
+    def test_read_regular_file_rejects_a_directory(self, tmp_path):
+        directory = tmp_path / "diagram.mmd"
+        directory.mkdir()
+        content, status = read_regular_file(directory)
+        assert content is None
+        assert status.reason is RegularFileReason.NOT_REGULAR
+
+    def test_read_regular_file_reports_a_missing_path(self, tmp_path):
+        content, status = read_regular_file(tmp_path / "missing.mmd")
+        assert content is None
+        assert status.reason is RegularFileReason.NOT_FOUND
+
+    def test_returns_false_for_a_path_with_an_embedded_null_byte(self, tmp_path):
+        """A null byte makes stat raise ValueError; the helper must not propagate it."""
+        assert is_regular_file(tmp_path / "bad\x00name.mmd") is False
+
+    def test_returns_false_for_a_fifo(self, tmp_path):
+        """A FIFO must be rejected by stat() alone, without blocking on open()."""
+        fifo = tmp_path / "pipe.mmd"
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("os.mkfifo is unavailable on this platform")
+        os.mkfifo(fifo)
+        assert is_regular_file(fifo) is False
+
+    def test_returns_false_for_a_symlink_to_a_directory(self, tmp_path):
+        """A symlink that resolves to a directory is not a regular file."""
+        directory = tmp_path / "dir.mmd"
+        directory.mkdir()
+        link = tmp_path / "dir-link.mmd"
+        try:
+            os.symlink(directory, link)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+        assert is_regular_file(link) is False
+
+    def test_regular_file_error_is_none_for_a_regular_file(self, tmp_path):
+        regular = tmp_path / "flow.mmd"
+        regular.write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        assert regular_file_error(regular) is None
+
+    def test_regular_file_error_names_a_missing_path(self, tmp_path):
+        missing = tmp_path / "missing.mmd"
+        assert regular_file_error(missing) == f"file not found: {missing}"
+
+    def test_regular_file_error_names_a_non_regular_path(self, tmp_path):
+        directory = tmp_path / "dir.mmd"
+        directory.mkdir()
+        assert regular_file_error(directory) == f"not a regular file: {directory}"
+
+    def test_regular_file_error_treats_enotdir_as_not_found(self, tmp_path):
+        regular = tmp_path / "file.mmd"
+        regular.write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        missing_child = regular / "child.mmd"
+        assert regular_file_error(missing_child) == f"file not found: {missing_child}"
+
+    def test_regular_file_error_reports_permission_denied(self, tmp_path):
+        """A path under a non-searchable directory is EACCES, not 'not found'."""
+        if os.geteuid() == 0:
+            pytest.skip("root bypasses directory permissions")
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        child = locked / "child.mmd"
+        child.write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        locked.chmod(0o000)
+        try:
+            error = regular_file_error(child)
+        finally:
+            locked.chmod(0o755)
+        assert error is not None
+        assert error.startswith(f"cannot stat path: {child}:")
+        assert "Permission denied" in error
+
+    def test_regular_file_error_reports_a_symlink_loop(self, tmp_path):
+        """A symlink loop is ELOOP, not 'not found'."""
+        first = tmp_path / "loop-a.mmd"
+        second = tmp_path / "loop-b.mmd"
+        try:
+            os.symlink(second, first)
+            os.symlink(first, second)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlink loops unavailable: {exc}")
+        error = regular_file_error(first)
+        assert error is not None
+        assert error.startswith(f"cannot stat path: {first}:")
+        assert "Too many levels of symbolic links" in error
+
+
+class TestRegularFileStatus:
+    """Structured reasons: callers branch on the reason, not on message text."""
+
+    def test_regular_file_reports_ok(self, tmp_path):
+        regular = tmp_path / "diagram.mmd"
+        regular.write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        status = check_regular_file(regular)
+        assert status.reason is RegularFileReason.OK
+        assert status.detail is None
+
+    def test_directory_reports_not_regular(self, tmp_path):
+        directory = tmp_path / "diagrams"
+        directory.mkdir()
+        status = check_regular_file(directory)
+        assert status.reason is RegularFileReason.NOT_REGULAR
+        assert status.detail == f"not a regular file: {directory}"
+
+    def test_missing_path_reports_not_found(self, tmp_path):
+        missing = tmp_path / "missing.mmd"
+        status = check_regular_file(missing)
+        assert status.reason is RegularFileReason.NOT_FOUND
+        assert status.detail == f"file not found: {missing}"
+
+    def test_null_byte_reports_unstatable(self):
+        """An embedded null byte is a stat failure, not 'not found' or 'not regular'."""
+        status = check_regular_file("\0")
+        assert status.reason is RegularFileReason.UNSTATABLE
+        assert "cannot stat path" in status.detail
+
+    def test_legacy_helpers_still_return_the_same_messages(self, tmp_path):
+        regular = tmp_path / "diagram.mmd"
+        regular.write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        assert regular_file_error(regular) is None
+        assert is_regular_file(regular) is True
+
+        directory = tmp_path / "diagrams"
+        directory.mkdir()
+        assert regular_file_error(directory) == f"not a regular file: {directory}"
+        assert is_regular_file(directory) is False
+
+
+class TestInputGuardsRejectDirectories:
+    """Directory inputs must be rejected by every input guard (AC-2, AC-3).
+
+    ``_discover_work_items`` records the rejection as an input error (and keeps
+    collecting the other files) while ``_validate_mmd_file`` returns 1, and
+    both print the friendly "not a regular file" message rather than a raw
+    OSError or a misleading "file not found".
+    """
+
+    def test_discover_work_items_records_a_directory_as_an_error(self, tmp_path):
+        directory = tmp_path / "not-a-file.md"
+        directory.mkdir()
+        work_items, errors, empty_files = validate_mermaid._discover_work_items(
+            [str(directory)], tmp_path
+        )
+        assert work_items == []
+        assert errors == [f"not a regular file: {directory}"]
+        assert empty_files == []
+
+    def test_validate_mmd_file_returns_1_for_a_directory(self, tmp_path, capsys):
+        directory = tmp_path / "not-a-file.mmd"
+        directory.mkdir()
+        assert mermaid_validation._validate_mmd_file(str(directory), tmp_path) == 1
+        captured = capsys.readouterr()
+        assert f"Error: not a regular file: {directory}" in captured.err
+
+    def test_run_returns_1_for_a_directory(self, tmp_path, capsys):
+        directory = tmp_path / "not-a-file.md"
+        directory.mkdir()
+        with patch("validate_mermaid._repo_root", return_value=tmp_path):
+            assert validate_mermaid.run([str(directory)]) == 1
+        captured = capsys.readouterr()
+        assert f"Error: not a regular file: {directory}" in captured.err
+
+    def test_run_returns_1_for_a_missing_path(self, tmp_path, capsys):
+        missing = tmp_path / "missing.md"
+        with patch("validate_mermaid._repo_root", return_value=tmp_path):
+            assert validate_mermaid.run([str(missing)]) == 1
+        captured = capsys.readouterr()
+        assert f"Error: file not found: {missing}" in captured.err
+
+    def test_resolve_failure_is_reported(self, tmp_path, capsys, monkeypatch):
+        md = tmp_path / "page.md"
+        md.write_text("```mermaid\ngraph TD\n  A --> B\n```\n", encoding="utf-8")
+        real_resolve = Path.resolve
+
+        def flaky_resolve(self, *args, **kwargs):
+            if self == md:
+                raise OSError("cannot resolve")
+            return real_resolve(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "resolve", flaky_resolve)
+        with patch("validate_mermaid._repo_root", return_value=tmp_path):
+            assert validate_mermaid.run([str(md)]) == 1
+        captured = capsys.readouterr()
+        assert "cannot resolve" in captured.err
+
+    def test_read_failure_after_precheck_is_reported(self, tmp_path, capsys):
+        """A swap between the pre-check and the read is caught by the descriptor guard."""
+        md = tmp_path / "page.md"
+        md.write_text("```mermaid\ngraph TD\n  A --> B\n```\n", encoding="utf-8")
+        failure = RegularFileStatus(md, RegularFileReason.UNSTATABLE, "cannot read boom")
+        with (
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+            patch("validate_mermaid.read_regular_file", return_value=(None, failure)),
+        ):
+            assert validate_mermaid.run([str(md)]) == 1
+        captured = capsys.readouterr()
+        assert "cannot read boom" in captured.err
+
+
+class TestInputGuardsAcceptRegularFiles:
+    """Existing regular files must still be accepted by every input guard (AC-2)."""
+
+    def test_discover_work_items_returns_work_items_for_a_markdown_file(self, tmp_path):
+        md = tmp_path / "page.md"
+        md.write_text("```mermaid\ngraph TD\n  A --> B\n```\n", encoding="utf-8")
+        work_items, errors, empty_files = validate_mermaid._discover_work_items([str(md)], tmp_path)
+        assert errors == []
+        assert empty_files == []
+        assert len(work_items) == 1
+        source_path, index, diagram_src, is_mmd = work_items[0]
+        assert source_path == str(md)
+        assert index == 1
+        assert is_mmd is False
+        assert "A --> B" in diagram_src
+
+    def test_validate_mmd_file_returns_0_for_a_regular_file(self, tmp_path):
+        mmd = tmp_path / "flow.mmd"
+        mmd.write_text("flowchart LR\n  A-->B\n", encoding="utf-8")
+        with (
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
+            patch("mermaid_validation.validate_block", return_value=(True, "")),
+        ):
+            assert mermaid_validation._validate_mmd_file(str(mmd), tmp_path) == 0
+
+    def test_validate_mmd_file_accepts_a_symlink_to_a_regular_file(self, tmp_path):
+        target = tmp_path / "flow.mmd"
+        target.write_text("flowchart LR\n  A-->B\n", encoding="utf-8")
+        link = tmp_path / "link.mmd"
+        try:
+            os.symlink(target, link)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+        with (
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
+            patch("mermaid_validation.validate_block", return_value=(True, "")),
+        ):
+            assert mermaid_validation._validate_mmd_file(str(link), tmp_path) == 0
+
+
+class TestInputGuardsRejectNonRegularMmdFiles:
+    """Non-regular .mmd inputs must be rejected before anything is read (AC-2).
+
+    The .mmd branch used to read the file before the existence guard, so a
+    directory or dangling symlink produced a raw OSError and a FIFO blocked
+    forever.  Every one of these must now exit 1 with the friendly message.
+    """
+
+    @staticmethod
+    def _make_fifo(path: Path) -> None:
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("os.mkfifo is unavailable on this platform")
+        os.mkfifo(path)
+
+    def test_discover_work_items_records_an_mmd_directory_as_an_error(self, tmp_path):
+        directory = tmp_path / "not-a-file.mmd"
+        directory.mkdir()
+        work_items, errors, empty_files = validate_mermaid._discover_work_items(
+            [str(directory)], tmp_path
+        )
+        assert work_items == []
+        assert errors == [f"not a regular file: {directory}"]
+        assert empty_files == []
+
+    def test_discover_work_items_records_a_dangling_mmd_symlink_as_an_error(self, tmp_path):
+        link = tmp_path / "dangling.mmd"
+        try:
+            os.symlink(tmp_path / "missing.mmd", link)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+        work_items, errors, empty_files = validate_mermaid._discover_work_items(
+            [str(link)], tmp_path
+        )
+        assert work_items == []
+        assert errors == [f"file not found: {link}"]
+        assert empty_files == []
+
+    def test_run_returns_1_for_an_mmd_directory(self, tmp_path, capsys):
+        directory = tmp_path / "not-a-file.mmd"
+        directory.mkdir()
+        assert validate_mermaid.run([str(directory)]) == 1
+        captured = capsys.readouterr()
+        assert f"Error: not a regular file: {directory}" in captured.err
+
+    def test_run_returns_1_for_a_dangling_mmd_symlink(self, tmp_path, capsys):
+        link = tmp_path / "dangling.mmd"
+        try:
+            os.symlink(tmp_path / "missing.mmd", link)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+        assert validate_mermaid.run([str(link)]) == 1
+        captured = capsys.readouterr()
+        assert f"Error: file not found: {link}" in captured.err
+
+    def test_discover_work_items_does_not_block_on_a_fifo_mmd(self, tmp_path):
+        fifo = tmp_path / "blocked.mmd"
+        self._make_fifo(fifo)
+        work_items, errors, empty_files = _call_with_deadline(
+            validate_mermaid._discover_work_items, [str(fifo)], tmp_path
+        )
+        assert work_items == []
+        assert errors == [f"not a regular file: {fifo}"]
+        assert empty_files == []
+
+    def test_validate_mmd_file_does_not_block_on_a_fifo(self, tmp_path, capsys):
+        fifo = tmp_path / "blocked.mmd"
+        self._make_fifo(fifo)
+        assert _call_with_deadline(mermaid_validation._validate_mmd_file, str(fifo), tmp_path) == 1
+        captured = capsys.readouterr()
+        assert f"Error: not a regular file: {fifo}" in captured.err
+
+    def test_discover_work_items_reads_mmd_through_a_single_descriptor(self):
+        """The .mmd path must not stat-then-read_text: one descriptor read."""
+        import inspect
+
+        import validate_mermaid as vm
+
+        src = inspect.getsource(vm._discover_work_items)
+        assert "read_regular_file(" in src
+        assert "regular_file_error(" not in src
+        assert ".read_text(" not in src
+
+    def test_validate_mmd_file_reads_through_a_single_descriptor(self):
+        """The .mmd read must be the descriptor-checked read, not a stat + read_text."""
+        import inspect
+
+        import mermaid_validation
+
+        src = inspect.getsource(mermaid_validation._validate_mmd_file)
+        assert "read_regular_file(" in src
+        assert "regular_file_error(" not in src
+        assert ".read_text(" not in src
+
+    def test_run_returns_1_for_a_fifo_mmd(self, tmp_path, capsys):
+        fifo = tmp_path / "blocked.mmd"
+        self._make_fifo(fifo)
+        assert _call_with_deadline(validate_mermaid.run, [str(fifo)]) == 1
+        captured = capsys.readouterr()
+        assert f"Error: not a regular file: {fifo}" in captured.err
+
+    def test_discover_work_items_records_a_device_as_an_error(self, tmp_path):
+        device = Path("/dev/null")
+        if not device.exists():
+            pytest.skip("/dev/null is not available")
+        # repo_root="/" puts the device inside the root so the test reaches the
+        # regular-file guard instead of the out-of-repo containment check.
+        work_items, errors, empty_files = validate_mermaid._discover_work_items(
+            [str(device)], Path("/")
+        )
+        assert work_items == []
+        assert errors == [f"not a regular file: {device}"]
+        assert empty_files == []
 
 
 _ONE_BLOCK = ["graph TD\n  A --> B\n"]
@@ -217,6 +760,29 @@ class TestExtractMermaidBlocksFileErrors:
         assert str(md) in str(excinfo.value)
 
 
+class TestExtractMermaidBlocksRejectsNonRegularFiles:
+    """extract_mermaid_blocks must guard its input before opening it.
+
+    The function is public and re-exported, so a FIFO passed directly would
+    otherwise block on open() with no deadline.  The CLI is protected by
+    _discover_work_items, but the guard must live here too.
+    """
+
+    def test_rejects_a_fifo_input_without_blocking(self, tmp_path):
+        fifo = tmp_path / "pipe.md"
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("os.mkfifo is unavailable on this platform")
+        os.mkfifo(fifo)
+        with pytest.raises(RuntimeError, match="not a regular file"):
+            _call_with_deadline(mermaid_discovery.extract_mermaid_blocks, str(fifo))
+
+    def test_rejects_a_directory_input_without_blocking(self, tmp_path):
+        directory = tmp_path / "page.md"
+        directory.mkdir()
+        with pytest.raises(RuntimeError, match="not a regular file"):
+            mermaid_discovery.extract_mermaid_blocks(str(directory))
+
+
 class TestRunFileReadErrors:
     """Tests for run() handling RuntimeError raised by extract_mermaid_blocks."""
 
@@ -225,10 +791,9 @@ class TestRunFileReadErrors:
         md.write_text("# test", encoding="utf-8")
         error_msg = f"Cannot read {md}: permission denied"
         with (
-            patch("validate_mermaid.Path.is_file", return_value=True),
             patch("validate_mermaid._repo_root", return_value=tmp_path),
             patch(
-                "validate_mermaid.extract_mermaid_blocks",
+                "validate_mermaid.extract_mermaid_blocks_from_content",
                 side_effect=RuntimeError(error_msg),
             ),
         ):
@@ -240,10 +805,9 @@ class TestRunFileReadErrors:
         md.write_text("# test", encoding="utf-8")
         error_msg = f"Cannot read {md}: permission denied"
         with (
-            patch("validate_mermaid.Path.is_file", return_value=True),
             patch("validate_mermaid._repo_root", return_value=tmp_path),
             patch(
-                "validate_mermaid.extract_mermaid_blocks",
+                "validate_mermaid.extract_mermaid_blocks_from_content",
                 side_effect=RuntimeError(error_msg),
             ),
         ):
@@ -255,50 +819,179 @@ class TestRunFileReadErrors:
 class TestValidateBlockPuppeteerConfig:
     """Tests for puppeteer config branch in validate_block()."""
 
-    def test_validate_block_appends_puppeteer_config_when_present(self):
-        import subprocess
-
-        def _write_svg_and_succeed(cmd, **kwargs):
-            input_flag = cmd.index("--input")
-            from pathlib import Path as _Path
-
-            out_file = _Path(cmd[input_flag + 1]).with_suffix(".svg")
-            out_file.write_bytes(b"<svg>" + b"x" * 200 + b"</svg>")
-            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+    def test_validate_block_appends_puppeteer_config_when_present(self, tmp_path):
+        config = tmp_path / "puppeteer-config.json"
+        config.write_text("{}", encoding="utf-8")
 
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", config),
             patch(
                 "mermaid_validation.subprocess.run",
                 side_effect=_write_svg_and_succeed,
             ) as mock_run,
         ):
-            mock_cfg.exists.return_value = True
-            mock_cfg.__str__ = lambda s: "/tmp/puppeteer-config.json"
             ok, _ = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is True
         call_args = mock_run.call_args[0][0]
         assert "--puppeteerConfigFile" in call_args
+        assert call_args[call_args.index("--puppeteerConfigFile") + 1] == str(config)
 
     def test_validate_block_returns_true_on_success(self):
-        import subprocess
-
-        def _write_svg_and_succeed(cmd, **kwargs):
-            input_flag = cmd.index("--input")
-            from pathlib import Path as _Path
-
-            out_file = _Path(cmd[input_flag + 1]).with_suffix(".svg")
-            out_file.write_bytes(b"<svg>" + b"x" * 200 + b"</svg>")
-            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
-
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
-            patch("mermaid_validation.subprocess.run", side_effect=_write_svg_and_succeed),
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
+            patch(
+                "mermaid_validation.subprocess.run",
+                side_effect=_write_svg_and_succeed,
+            ) as mock_run,
         ):
-            mock_cfg.exists.return_value = False
             ok, stderr = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is True
         assert stderr == ""
+        call_args = mock_run.call_args[0][0]
+        assert "--puppeteerConfigFile" not in call_args
+
+
+class TestPuppeteerConfigRejectsNonRegularFiles:
+    """A Puppeteer config that exists but is not a regular file must not reach mmdc."""
+
+    @staticmethod
+    def _make_fifo(path: Path) -> None:
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("os.mkfifo is unavailable on this platform")
+        os.mkfifo(path)
+
+    def test_fifo_config_fails_fast_without_calling_mmdc(self, tmp_path):
+        import subprocess
+
+        fifo = tmp_path / "puppeteer-config.json"
+        self._make_fifo(fifo)
+        calls = []
+
+        def _record(cmd, **kwargs):
+            calls.append(cmd)
+            out_path = Path(cmd[cmd.index("--input") + 1]).with_suffix(".svg")
+            out_path.write_bytes(b"<svg>" + b"x" * 200 + b"</svg>")
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with patch("mermaid_validation.PUPPETEER_CONFIG", fifo):
+            ok, message = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
+
+        assert ok is False
+        assert "PUPPETEER_CONFIG is not a regular file" in message
+        assert calls == [], "mmdc must not be invoked with a non-regular config"
+
+    def test_directory_config_fails_fast_without_calling_mmdc(self, tmp_path):
+        import subprocess
+
+        config_dir = tmp_path / "puppeteer-config.json"
+        config_dir.mkdir()
+        calls = []
+
+        def _record(cmd, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with patch("mermaid_validation.PUPPETEER_CONFIG", config_dir):
+            ok, message = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
+
+        assert ok is False
+        assert "PUPPETEER_CONFIG is not a regular file" in message
+        assert calls == []
+
+    def test_unstatable_config_warns_and_omits_the_flag(self):
+        import subprocess
+
+        # An embedded null byte makes os.stat raise ValueError, which the guard
+        # reports as "cannot stat path" (distinct from a missing path).
+        unstatable = "\0"
+        calls = []
+
+        def _record(cmd, **kwargs):
+            calls.append(cmd)
+            out_path = Path(cmd[cmd.index("--input") + 1]).with_suffix(".svg")
+            out_path.write_bytes(b"<svg>" + b"x" * 200 + b"</svg>")
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with (
+            patch("mermaid_validation.PUPPETEER_CONFIG", unstatable),
+            patch("mermaid_validation.subprocess.run", side_effect=_record),
+        ):
+            ok, _ = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
+
+        assert ok is True
+        assert calls
+        assert all("--puppeteerConfigFile" not in cmd for cmd in calls)
+
+    def test_validate_block_does_not_retry_a_non_regular_config(self, tmp_path):
+        import subprocess
+
+        attempts = []
+
+        def _record(cmd, **kwargs):
+            attempts.append(cmd)
+            return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="")
+
+        config_dir = tmp_path / "puppeteer-config.json"
+        config_dir.mkdir()
+        with patch("mermaid_validation.PUPPETEER_CONFIG", config_dir):
+            ok, message = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
+
+        assert ok is False
+        assert "PUPPETEER_CONFIG is not a regular file" in message
+        assert attempts == []
+
+    def test_run_mmdc_uses_the_structured_reason_not_the_legacy_message(self, tmp_path):
+        """A reworded regular_file_error() must not change the fail-closed decision."""
+
+        config_dir = tmp_path / "puppeteer-config.json"
+        config_dir.mkdir()
+        status = RegularFileStatus(
+            config_dir, RegularFileReason.NOT_REGULAR, f"not a regular file: {config_dir}"
+        )
+
+        with (
+            patch("mermaid_validation.PUPPETEER_CONFIG", config_dir),
+            patch("mermaid_validation.check_regular_file", return_value=status),
+            # The legacy formatter disagrees with the structured reason; the
+            # decision must still come from the structured check.
+            patch("path_utils.regular_file_error", return_value=None),
+            patch("mermaid_validation.subprocess.run") as mock_run,
+        ):
+            ok, message = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
+
+        assert ok is False
+        assert "PUPPETEER_CONFIG is not a regular file" in message
+        mock_run.assert_not_called()
+
+    def test_validate_block_retries_when_the_message_looks_config_related_but_it_is_not(
+        self, tmp_path
+    ):
+        """stderr text must not drive the retry decision (the config is fine)."""
+        import subprocess
+
+        attempts = []
+
+        def _fail_once_then_succeed(cmd, **kwargs):
+            attempts.append(cmd)
+            if len(attempts) == 1:
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=1,
+                    stdout="",
+                    stderr="PUPPETEER_CONFIG is not a regular file: stale",
+                )
+            out_path = Path(cmd[cmd.index("--input") + 1]).with_suffix(".svg")
+            out_path.write_bytes(b"<svg>" + b"x" * 200 + b"</svg>")
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with (
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
+            patch("mermaid_validation.subprocess.run", side_effect=_fail_once_then_succeed),
+        ):
+            ok, _ = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
+
+        assert ok is True
+        assert len(attempts) == 2
 
 
 class TestParseArgs:
@@ -319,15 +1012,111 @@ class TestParseArgs:
         """This behavior no longer applies: parse_args() accepts zero arguments (nargs='*')."""
         pass
 
+    def test_parse_args_declares_discover_mmd(self):
+        argv = ["validate_mermaid.py", "--discover-mmd"]
+        with patch("validate_mermaid.sys.argv", argv):
+            args = validate_mermaid.parse_args()
+        assert args.discover_mmd is True
+        assert args.discover_md is False
+
+    def test_parse_args_declares_discover_md(self):
+        argv = ["validate_mermaid.py", "--discover-md"]
+        with patch("validate_mermaid.sys.argv", argv):
+            args = validate_mermaid.parse_args()
+        assert args.discover_md is True
+        assert args.discover_mmd is False
+
+    def test_help_lists_discover_mmd(self, capsys):
+        """The flag is part of the documented CLI surface and appears in --help."""
+        with (
+            patch("validate_mermaid.sys.argv", ["validate_mermaid.py", "--help"]),
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            validate_mermaid.parse_args()
+        assert exc_info.value.code == 0
+        assert "--discover-mmd" in capsys.readouterr().out
+
+    def test_parse_args_has_a_docstring(self):
+        """The public parser documents its arguments and return value."""
+        assert validate_mermaid.parse_args.__doc__
+
+    def test_main_routes_discovery_flags_through_parse_args(self, capsys):
+        """main() must honour the flag returned by parse_args, not sys.argv."""
+        from types import SimpleNamespace
+
+        namespace = SimpleNamespace(
+            md_files=[], discover_md=False, discover_mmd=True, max_workers=None
+        )
+        with (
+            patch("validate_mermaid.parse_args", return_value=namespace),
+            patch("validate_mermaid.discover_files", return_value=(["docs/a.md"], ["docs/a.mmd"])),
+            patch("validate_mermaid.shutil.which", return_value=None) as mock_which,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            validate_mermaid.main()
+        assert exc_info.value.code == 0
+        assert capsys.readouterr().out == "docs/a.mmd\n"
+        mock_which.assert_not_called()
+
+    def test_main_discover_md_prints_only_markdown_files(self, capsys):
+        """The Makefile's --discover-md path prints Markdown and nothing else."""
+        from types import SimpleNamespace
+
+        namespace = SimpleNamespace(
+            md_files=[], discover_md=True, discover_mmd=False, max_workers=None
+        )
+        with (
+            patch("validate_mermaid.parse_args", return_value=namespace),
+            patch("validate_mermaid.discover_files", return_value=(["docs/a.md"], ["docs/a.mmd"])),
+            patch("validate_mermaid.shutil.which", return_value=None) as mock_which,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            validate_mermaid.main()
+        assert exc_info.value.code == 0
+        assert capsys.readouterr().out == "docs/a.md\n"
+        mock_which.assert_not_called()
+
+    def test_main_has_a_docstring(self):
+        """The public entry point documents its modes and exit codes."""
+        assert validate_mermaid.main.__doc__
+
+    @pytest.mark.parametrize("value", ["0", "-1", "-5"])
+    def test_parse_args_rejects_non_positive_max_workers(self, value, capsys):
+        """A non-positive worker count is a usage error, not a crashed thread pool."""
+        argv = ["validate_mermaid.py", "--max-workers", value]
+        with patch("validate_mermaid.sys.argv", argv), pytest.raises(SystemExit) as exc_info:
+            validate_mermaid.parse_args()
+        assert exc_info.value.code == 2
+        assert "positive integer" in capsys.readouterr().err
+
+    def test_parse_args_accepts_a_positive_max_workers(self):
+        argv = ["validate_mermaid.py", "--max-workers", "8"]
+        with patch("validate_mermaid.sys.argv", argv):
+            args = validate_mermaid.parse_args()
+        assert args.max_workers == 8
+
+    @pytest.mark.parametrize("value", ["abc", ""])
+    def test_parse_args_rejects_a_non_integer_max_workers(self, value, capsys):
+        """A non-integer is also a usage error (exit 2), not a pool crash."""
+        argv = ["validate_mermaid.py", "--max-workers", value]
+        with patch("validate_mermaid.sys.argv", argv), pytest.raises(SystemExit) as exc_info:
+            validate_mermaid.parse_args()
+        assert exc_info.value.code == 2
+        assert "expected an integer" in capsys.readouterr().err
+
+    def test_run_rejects_a_non_positive_worker_limit(self):
+        """run() refuses the same value instead of a ValueError from the pool."""
+        with pytest.raises(ValueError, match="must be greater than 0"):
+            validate_mermaid.run(["docs/azure/files/networking/networking.md"], worker_limit=0)
+
 
 class TestMainHappyPath:
     """run() returns 0 when all diagrams pass."""
 
     def test_run_returns_0_when_all_diagrams_pass(self, capsys):
         with (
-            patch("validate_mermaid.extract_mermaid_blocks", return_value=_ONE_BLOCK),
+            patch("validate_mermaid.extract_mermaid_blocks_from_content", return_value=_ONE_BLOCK),
             patch("validate_mermaid.validate_block", return_value=(True, "")),
-            patch("validate_mermaid.Path.is_file", return_value=True),
         ):
             result = validate_mermaid.run(["docs/azure/files/networking/networking.md"])
         assert result == 0
@@ -340,18 +1129,16 @@ class TestMainAggregateFail:
 
     def test_run_returns_1_when_diagram_fails(self):
         with (
-            patch("validate_mermaid.extract_mermaid_blocks", return_value=_ONE_BLOCK),
+            patch("validate_mermaid.extract_mermaid_blocks_from_content", return_value=_ONE_BLOCK),
             patch("validate_mermaid.validate_block", return_value=(False, "syntax error")),
-            patch("validate_mermaid.Path.is_file", return_value=True),
         ):
             result = validate_mermaid.run(["docs/azure/files/networking/networking.md"])
         assert result == 1
 
     def test_run_prints_failure_summary(self, capsys):
         with (
-            patch("validate_mermaid.extract_mermaid_blocks", return_value=_ONE_BLOCK),
+            patch("validate_mermaid.extract_mermaid_blocks_from_content", return_value=_ONE_BLOCK),
             patch("validate_mermaid.validate_block", return_value=(False, "syntax error")),
-            patch("validate_mermaid.Path.is_file", return_value=True),
         ):
             validate_mermaid.run(["docs/azure/files/networking/networking.md"])
         captured = capsys.readouterr()
@@ -363,16 +1150,14 @@ class TestMainZeroBlocks:
 
     def test_run_returns_0_when_no_blocks_found(self):
         with (
-            patch("validate_mermaid.extract_mermaid_blocks", return_value=[]),
-            patch("validate_mermaid.Path.is_file", return_value=True),
+            patch("validate_mermaid.extract_mermaid_blocks_from_content", return_value=[]),
         ):
             result = validate_mermaid.run(["docs/azure/files/networking/networking.md"])
         assert result == 0
 
     def test_run_prints_warning_to_stderr_when_no_blocks_found(self, capsys):
         with (
-            patch("validate_mermaid.extract_mermaid_blocks", return_value=[]),
-            patch("validate_mermaid.Path.is_file", return_value=True),
+            patch("validate_mermaid.extract_mermaid_blocks_from_content", return_value=[]),
         ):
             validate_mermaid.run(["docs/azure/files/networking/networking.md"])
         captured = capsys.readouterr()
@@ -394,7 +1179,6 @@ class TestTraversalGuard:
             return original_resolve(self, strict=strict)
 
         with (
-            patch.object(Path, "is_file", return_value=True),
             patch.object(Path, "resolve", fake_resolve),
             patch("validate_mermaid._repo_root", return_value=Path("/tmp/fake-repo-root")),
         ):
@@ -440,9 +1224,8 @@ class TestTraversalGuard:
         valid_path = str(repo_root / "docs" / "azure" / "files" / "networking" / "networking.md")
 
         with (
-            patch.object(Path, "is_file", return_value=True),
             patch(
-                "validate_mermaid.extract_mermaid_blocks",
+                "validate_mermaid.extract_mermaid_blocks_from_content",
                 return_value=["graph TD\n  A --> B\n"],
             ),
             patch("validate_mermaid.validate_block", return_value=(True, "")),
@@ -451,6 +1234,42 @@ class TestTraversalGuard:
         assert result == 0
         captured = capsys.readouterr()
         assert "outside repository root" not in captured.err
+
+
+class TestOutOfRepoMarkdownRejectedBeforeReading:
+    """An out-of-repo Markdown input must be rejected before it is opened.
+
+    Regression: the input used to be read (and decoded) before the
+    repository-root containment check, so an out-of-repo file was reported
+    with a decode error instead of "path outside repository root", and a large
+    file was read into memory before it was rejected.
+    """
+
+    def test_out_of_repo_markdown_with_undecodable_bytes_is_rejected_before_decode(
+        self, tmp_path, capsys
+    ):
+        outside = tmp_path / "outside.md"
+        outside.write_bytes(b"\xff\xfe not valid utf-8")
+        assert validate_mermaid.run([str(outside)]) == 1
+        captured = capsys.readouterr()
+        assert "path outside repository root" in captured.err
+        assert "cannot decode" not in captured.err
+
+    def test_symlink_inside_repo_pointing_outside_is_rejected_before_read(self, tmp_path, capsys):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        outside = tmp_path / "outside.md"
+        outside.write_bytes(b"\xff\xfe not valid utf-8")
+        link = repo / "page.md"
+        try:
+            os.symlink(outside, link)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+        with patch("validate_mermaid._repo_root", return_value=repo):
+            assert validate_mermaid.run([str(link)]) == 1
+        captured = capsys.readouterr()
+        assert "path outside repository root" in captured.err
+        assert "cannot decode" not in captured.err
 
 
 class TestValidateBlockDegenerateSvg:
@@ -474,13 +1293,145 @@ class TestValidateBlockDegenerateSvg:
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", side_effect=_write_empty_svg_and_succeed),
         ):
-            mock_cfg.exists.return_value = False
             ok, msg = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is False
         assert msg == "mmdc produced an empty/degenerate SVG (possible silent render failure)"
+
+
+class TestRunMmdcOutputDirectory:
+    """The mmdc output guard rejects a directory at the generated .svg path (AC-2 exception)."""
+
+    @staticmethod
+    def _derive_out_path(cmd):
+        return Path(cmd[cmd.index("--input") + 1]).with_suffix(".svg")
+
+    def test_directory_at_svg_path_returns_false_with_non_regular_message(self):
+        """A directory at the SVG path is reported as such, not as a silent render failure."""
+        import subprocess
+
+        artefacts: list[Path] = []
+
+        def _succeed_and_create_directory(cmd, **kwargs):
+            out_path = self._derive_out_path(cmd)
+            out_path.mkdir()
+            artefacts.append(out_path)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        try:
+            with (
+                patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
+                patch(
+                    "mermaid_validation.subprocess.run",
+                    side_effect=_succeed_and_create_directory,
+                ),
+            ):
+                ok, message = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
+            assert ok is False
+            assert message == f"mmdc did not produce a regular output file: {artefacts[0]}"
+        finally:
+            for path in artefacts:
+                shutil.rmtree(path, ignore_errors=True)
+
+    def test_directory_at_svg_path_is_not_removed_by_cleanup(self):
+        """Cleanup leaves a directory alone instead of raising IsADirectoryError."""
+        import subprocess
+
+        artefacts: list[Path] = []
+
+        def _succeed_and_create_directory(cmd, **kwargs):
+            out_path = self._derive_out_path(cmd)
+            out_path.mkdir()
+            artefacts.append(out_path)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        try:
+            with (
+                patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
+                patch(
+                    "mermaid_validation.subprocess.run",
+                    side_effect=_succeed_and_create_directory,
+                ),
+            ):
+                ok, _ = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
+            assert ok is False
+            assert artefacts, "expected the mock to create the .svg directory"
+            assert artefacts[0].is_dir()
+        finally:
+            for path in artefacts:
+                shutil.rmtree(path, ignore_errors=True)
+
+    def test_regular_svg_output_is_removed_after_success(self):
+        """A regular SVG output is still cleaned up after a successful run."""
+        artefacts: list[Path] = []
+
+        ok = None
+        message = None
+        try:
+            with (
+                patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
+                patch(
+                    "mermaid_validation.subprocess.run",
+                    side_effect=partial(_write_svg_and_succeed, artefacts=artefacts),
+                ),
+            ):
+                ok, message = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
+            assert ok is True
+            assert message == ""
+            assert artefacts and not artefacts[0].exists()
+        finally:
+            for path in artefacts:
+                path.unlink(missing_ok=True)
+
+    def test_symlink_to_regular_file_output_is_removed_after_success(self):
+        """Cleanup still removes a symlink that points at a regular file."""
+        artefacts: list[Path] = []
+
+        ok = None
+        try:
+            with (
+                patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
+                patch(
+                    "mermaid_validation.subprocess.run",
+                    side_effect=partial(
+                        _write_svg_and_succeed,
+                        artefacts=artefacts,
+                        symlink_name="output-real.svg",
+                    ),
+                ),
+            ):
+                ok, _ = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
+            assert ok is True
+            assert artefacts
+            assert not artefacts[0].exists()
+            assert not artefacts[0].is_symlink()
+        finally:
+            for path in artefacts:
+                path.unlink(missing_ok=True)
+
+
+class TestStandaloneMmdRendering:
+    """The parallel renderer and the serial entry point share one implementation."""
+
+    @pytest.mark.parametrize(
+        ("ok", "stderr"), [(True, ""), (False, "render error")], ids=["pass", "fail"]
+    )
+    def test_render_mmd_result_matches_validate_mmd_file_output(self, tmp_path, capsys, ok, stderr):
+        """Both .mmd paths print identical lines and return the same exit code."""
+        mmd = tmp_path / "flow.mmd"
+        mmd.write_text("flowchart LR\n  A-->B\n", encoding="utf-8")
+
+        with patch("mermaid_validation.validate_block", return_value=(ok, stderr)):
+            serial_exit = mermaid_validation._validate_mmd_file(str(mmd), tmp_path)
+        serial_output = capsys.readouterr().out
+        capsys.readouterr()
+
+        parallel_exit = mermaid_validation._render_mmd_result(str(mmd), ok, stderr)
+
+        assert parallel_exit == serial_exit
+        assert capsys.readouterr().out == serial_output
 
 
 _REAL_MD = "docs/azure/files/networking/networking.md"
@@ -514,16 +1465,20 @@ class TestRealCheatSheetIntegration:
 class TestMainMultiFile:
     """Tests for run() when called with more than one Markdown file."""
 
-    def test_run_validates_second_file_when_first_has_no_blocks(self, capsys):
+    def test_run_validates_second_file_when_first_has_no_blocks(self, tmp_path, capsys):
+        empty = tmp_path / "empty.md"
+        empty.write_text("", encoding="utf-8")
+        real = tmp_path / "real.md"
+        real.write_text("```mermaid\ngraph TD\n  A --> B\n```\n", encoding="utf-8")
         with (
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
             patch(
-                "validate_mermaid.extract_mermaid_blocks",
+                "validate_mermaid.extract_mermaid_blocks_from_content",
                 side_effect=[[], ["graph TD\n  A --> B\n"]],
             ),
             patch("validate_mermaid.validate_block", return_value=(True, "")),
-            patch("validate_mermaid.Path.is_file", return_value=True),
         ):
-            result = validate_mermaid.run(["empty.md", "docs/azure/files/networking/networking.md"])
+            result = validate_mermaid.run([str(empty), str(real)])
         assert result == 0
 
 
@@ -546,19 +1501,211 @@ class TestExpandSnippetFileRead:
         result = mermaid_discovery._expand_snippet(block, tmp_path)
         assert result == snippet_content
 
-    def test_raises_runtime_error_when_file_unreadable(self, tmp_path):
+    def test_raises_file_not_found_when_snippet_target_missing(self, tmp_path):
+        """A missing target reports ENOENT, not the misleading 'not a regular file'."""
         block = '--8<-- "azure/diagrams/missing.mmd"'
-        with pytest.raises(RuntimeError, match="Cannot read snippet file"):
+        with pytest.raises(RuntimeError, match="file not found"):
             mermaid_discovery._expand_snippet(block, tmp_path)
 
+    def test_raises_not_a_regular_file_for_a_directory_snippet_target(self, tmp_path):
+        """An existing non-regular target reports 'not a regular file'."""
+        target = tmp_path / "azure" / "diagrams" / "directory.mmd"
+        target.mkdir(parents=True)
+        block = '--8<-- "azure/diagrams/directory.mmd"'
+        with pytest.raises(RuntimeError, match="not a regular file"):
+            mermaid_discovery._expand_snippet(block, tmp_path)
 
-class TestExpandSnippetsOSError:
-    """Covers expand_snippets(): an OSError leaves the directive unexpanded."""
+    def test_returns_none_for_a_non_directive_block(self, tmp_path):
+        assert mermaid_discovery._expand_snippet("graph TD\n  A --> B\n", tmp_path) is None
 
-    def test_missing_file_directive_left_unexpanded(self, tmp_path):
+
+class TestExpandSnippetsUnexpandable:
+    """Covers expand_snippets(): unexpandable directives raise (AC-3)."""
+
+    def test_missing_file_directive_raises(self, tmp_path):
         directive = '--8<-- "missing/file.md"'
-        result = mermaid_discovery.expand_snippets(directive, tmp_path)
-        assert result == directive
+        with pytest.raises(RuntimeError, match="file not found"):
+            mermaid_discovery.expand_snippets(directive, tmp_path)
+
+    def test_cyclic_include_raises_instead_of_hanging(self, tmp_path):
+        (tmp_path / "a.md").write_text('--8<-- "b.md"', encoding="utf-8")
+        (tmp_path / "b.md").write_text('--8<-- "a.md"', encoding="utf-8")
+        with pytest.raises(RuntimeError, match="cycle detected"):
+            mermaid_discovery.expand_snippets('--8<-- "a.md"', tmp_path)
+
+    def test_direct_self_cycle_raises(self, tmp_path):
+        (tmp_path / "self.md").write_text('--8<-- "self.md"', encoding="utf-8")
+        with pytest.raises(RuntimeError, match="cycle detected"):
+            mermaid_discovery.expand_snippets('--8<-- "self.md"', tmp_path)
+
+    def test_chain_at_the_limit_expands(self, tmp_path):
+        """n0 -> ... -> n10 (leaf) needs exactly _MAX_EXPAND_DEPTH nested includes."""
+        for index in range(10):
+            (tmp_path / f"n{index}.md").write_text(f'--8<-- "n{index + 1}.md"', encoding="utf-8")
+        (tmp_path / "n10.md").write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        result = mermaid_discovery.expand_snippets('--8<-- "n0.md"', tmp_path)
+        assert "A --> B" in result
+
+    def test_chain_longer_than_limit_raises_depth_error_not_cycle(self, tmp_path):
+        """A legitimate chain beyond the nested-include limit gets a depth error."""
+        # n0 -> ... -> n11 (leaf): 11 nested includes, one past the limit, with
+        # no cycle, so this must not be reported as a cycle.
+        for index in range(11):
+            (tmp_path / f"n{index}.md").write_text(f'--8<-- "n{index + 1}.md"', encoding="utf-8")
+        (tmp_path / "n11.md").write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        with pytest.raises(RuntimeError, match="maximum depth"):
+            mermaid_discovery.expand_snippets('--8<-- "n0.md"', tmp_path)
+
+    def test_cycle_with_newline_terminated_files_raises_cycle_not_depth(self, tmp_path):
+        """Regression: newline accumulation must not mask a cycle as a depth error.
+
+        The old whole-text comparison saw one extra newline per pass, so a real
+        loop hit the pass limit and reported a depth error instead.
+        """
+        (tmp_path / "a.md").write_text('--8<-- "b.md"\n', encoding="utf-8")
+        (tmp_path / "b.md").write_text('--8<-- "a.md"\n', encoding="utf-8")
+        with pytest.raises(RuntimeError, match="cycle detected") as excinfo:
+            mermaid_discovery.expand_snippets('--8<-- "a.md"', tmp_path)
+        assert "maximum depth" not in str(excinfo.value)
+
+    def test_diamond_include_is_not_a_cycle(self, tmp_path):
+        """A file included twice by different branches is a DAG, not a loop."""
+        (tmp_path / "d.md").write_text("graph TD\n  D --> E\n", encoding="utf-8")
+        (tmp_path / "b.md").write_text('--8<-- "d.md"\n', encoding="utf-8")
+        (tmp_path / "c.md").write_text('--8<-- "d.md"\n', encoding="utf-8")
+        (tmp_path / "a.md").write_text('--8<-- "b.md"\n--8<-- "c.md"\n', encoding="utf-8")
+        result = mermaid_discovery.expand_snippets('--8<-- "a.md"', tmp_path)
+        assert result.count("D --> E") == 2
+
+    def test_cycle_discovered_mid_chain_raises_cycle(self, tmp_path):
+        """A loop reached partway down a chain is still a cycle, not a depth error."""
+        (tmp_path / "c.md").write_text('--8<-- "b.md"\n', encoding="utf-8")
+        (tmp_path / "b.md").write_text('--8<-- "a.md"\n', encoding="utf-8")
+        (tmp_path / "a.md").write_text('--8<-- "b.md"\n', encoding="utf-8")
+        (tmp_path / "start.md").write_text('--8<-- "c.md"\n', encoding="utf-8")
+        with pytest.raises(RuntimeError, match="cycle detected"):
+            mermaid_discovery.expand_snippets('--8<-- "start.md"', tmp_path)
+
+    def test_undecodable_snippet_raises(self, tmp_path):
+        bad = tmp_path / "bad.mmd"
+        bad.write_bytes(b"\xff\xfe invalid utf-8")
+        with pytest.raises(RuntimeError, match="cannot decode"):
+            mermaid_discovery.expand_snippets('--8<-- "bad.mmd"', tmp_path)
+
+
+class TestExpandSnippetsAnchoredScope:
+    """Expansion only substitutes top-level or whole-block directives.
+
+    Regression: a global, unanchored substitution replaced a directive embedded
+    in a mermaid block alongside other diagram text, splicing a second diagram
+    into the block being validated and silently altering what was checked.
+    """
+
+    def test_leaves_a_partial_directive_inside_a_mermaid_block_alone(self, tmp_path):
+        (tmp_path / "extra.mmd").write_text("graph LR\n  X --> Y\n", encoding="utf-8")
+        page = '```mermaid\ngraph TD\n  A --> B\n--8<-- "extra.mmd"\n```'
+        result = mermaid_discovery.expand_snippets(page, tmp_path)
+        assert "X --> Y" not in result
+        assert '--8<-- "extra.mmd"' in result
+
+    def test_expands_a_whole_block_directive_inside_a_mermaid_fence(self, tmp_path):
+        (tmp_path / "flow.mmd").write_text("graph LR\n  X --> Y\n", encoding="utf-8")
+        page = '```mermaid\n--8<-- "flow.mmd"\n```'
+        result = mermaid_discovery.expand_snippets(page, tmp_path)
+        assert "X --> Y" in result
+        assert "--8<--" not in result
+
+    def test_expands_a_top_level_directive_outside_fences(self, tmp_path):
+        (tmp_path / "extra.mmd").write_text("graph LR\n  X --> Y\n", encoding="utf-8")
+        page = 'Prose before.\n--8<-- "extra.mmd"\nProse after.\n'
+        result = mermaid_discovery.expand_snippets(page, tmp_path)
+        assert "X --> Y" in result
+        assert "--8<--" not in result
+
+    def test_extract_blocks_does_not_merge_a_partial_directive_into_a_diagram(self, tmp_path):
+        (tmp_path / "extra.mmd").write_text("graph LR\n  X --> Y\n", encoding="utf-8")
+        page = tmp_path / "page.md"
+        page.write_text(
+            '```mermaid\ngraph TD\n  A --> B\n--8<-- "extra.mmd"\n```\n',
+            encoding="utf-8",
+        )
+        blocks = mermaid_discovery.extract_mermaid_blocks(str(page), snippet_base=tmp_path)
+        assert len(blocks) == 1
+        assert "A --> B" in blocks[0]
+        assert "X --> Y" not in blocks[0]
+        assert '--8<-- "extra.mmd"' in blocks[0]
+
+
+class TestExpandSnippetNonRegular:
+    """A FIFO or device snippet target must never block the expander (AC-3)."""
+
+    @staticmethod
+    def _make_fifo(path: Path) -> None:
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("os.mkfifo is unavailable on this platform")
+        os.mkfifo(path)
+
+    def test_expand_snippets_raises_for_a_fifo_directive(self, tmp_path):
+        fifo = tmp_path / "pipe.mmd"
+        self._make_fifo(fifo)
+        directive = '--8<-- "pipe.mmd"'
+        with pytest.raises(RuntimeError, match="not a regular file"):
+            _call_with_deadline(mermaid_discovery.expand_snippets, directive, tmp_path)
+
+    def test_extract_blocks_rejects_a_top_level_fifo_snippet(self, tmp_path):
+        """A non-regular top-level include must fail extraction, not be skipped."""
+        fifo = tmp_path / "pipe.mmd"
+        self._make_fifo(fifo)
+        page = tmp_path / "page.md"
+        page.write_text(
+            '```mermaid\ngraph TD\n  A --> B\n```\n--8<-- "pipe.mmd"\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(RuntimeError, match="not a regular file"):
+            mermaid_discovery.extract_mermaid_blocks(str(page), snippet_base=tmp_path)
+
+    def test_run_returns_1_for_a_top_level_fifo_snippet(self, tmp_path, capsys):
+        """Regression: the run must not exit 0 while an include is unexpanded."""
+        docs = tmp_path / "docs"
+        docs.mkdir()
+        fifo = docs / "pipe.mmd"
+        self._make_fifo(fifo)
+        page = tmp_path / "page.md"
+        page.write_text(
+            '```mermaid\ngraph TD\n  A --> B\n```\n--8<-- "pipe.mmd"\n',
+            encoding="utf-8",
+        )
+        with (
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+            patch("mermaid_discovery._repo_root", return_value=tmp_path),
+        ):
+            assert validate_mermaid.run([str(page)]) == 1
+        captured = capsys.readouterr()
+        assert "not a regular file" in captured.err
+
+    def test_run_returns_1_for_a_top_level_missing_snippet(self, tmp_path, capsys):
+        page = tmp_path / "page.md"
+        page.write_text(
+            '```mermaid\ngraph TD\n  A --> B\n```\n--8<-- "missing.mmd"\n',
+            encoding="utf-8",
+        )
+        with (
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+            patch("mermaid_discovery._repo_root", return_value=tmp_path),
+        ):
+            assert validate_mermaid.run([str(page)]) == 1
+        captured = capsys.readouterr()
+        assert "file not found" in captured.err
+
+    def test_extract_blocks_rejects_a_fifo_snippet_without_blocking(self, tmp_path):
+        fifo = tmp_path / "pipe.mmd"
+        self._make_fifo(fifo)
+        page = tmp_path / "page.md"
+        page.write_text('```mermaid\n--8<-- "pipe.mmd"\n```\n', encoding="utf-8")
+        with pytest.raises(RuntimeError, match="not a regular file"):
+            _call_with_deadline(
+                mermaid_discovery.extract_mermaid_blocks, str(page), snippet_base=tmp_path
+            )
 
 
 class TestExpandSnippetRejectsTraversal:
@@ -571,12 +1718,51 @@ class TestExpandSnippetRejectsTraversal:
 
 
 class TestExpandSnippetsRejectsTraversal:
-    """expand_snippets leaves traversal directives unexpanded."""
+    """expand_snippets raises on traversal directives instead of skipping them."""
 
     def test_rejects_traversal(self, tmp_path):
         directive = '--8<-- "../../../../etc/passwd"'
-        result = mermaid_discovery.expand_snippets(directive, tmp_path)
-        assert result == directive
+        with pytest.raises(RuntimeError, match="escapes base directory"):
+            mermaid_discovery.expand_snippets(directive, tmp_path)
+
+
+class TestSnippetPathUnresolvable:
+    """An embedded null in a directive path must fail closed with RuntimeError.
+
+    ``Path.resolve()`` rejects a NUL before any filesystem access, so the
+    resolve step is guarded and mapped to the same RuntimeError contract as
+    every other unexpandable snippet — a ValueError would escape the CLI's
+    ``except RuntimeError`` and produce a traceback instead of exit 1.
+    """
+
+    def test_expand_snippets_raises_for_a_null_byte_directive(self, tmp_path):
+        with pytest.raises(RuntimeError, match="Cannot resolve snippet path"):
+            mermaid_discovery.expand_snippets('--8<-- "bad\0name.mmd"', tmp_path)
+
+    def test_expand_snippet_raises_for_a_null_byte_directive(self, tmp_path):
+        with pytest.raises(RuntimeError, match="Cannot resolve snippet path"):
+            mermaid_discovery._expand_snippet('--8<-- "bad\0name.mmd"', tmp_path)
+
+    def test_extract_mermaid_blocks_raises_runtime_error_for_a_null_byte_snippet(self, tmp_path):
+        page = tmp_path / "page.md"
+        page.write_text('```mermaid\n--8<-- "bad\0name.mmd"\n```\n', encoding="utf-8")
+        with pytest.raises(RuntimeError, match="Cannot resolve snippet path"):
+            mermaid_discovery.extract_mermaid_blocks(str(page), snippet_base=tmp_path)
+
+    def test_run_returns_1_without_a_traceback_for_a_null_byte_snippet(self, tmp_path, capsys):
+        page = tmp_path / "page.md"
+        page.write_text(
+            '```mermaid\ngraph TD\n  A --> B\n```\n--8<-- "bad\0name.mmd"\n',
+            encoding="utf-8",
+        )
+        with (
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+            patch("mermaid_discovery._repo_root", return_value=tmp_path),
+        ):
+            assert validate_mermaid.run([str(page)]) == 1
+        captured = capsys.readouterr()
+        assert "Cannot resolve snippet path" in captured.err
+        assert "Traceback" not in captured.err
 
 
 class TestExtractMermaidBlocksNoExpand:
@@ -590,13 +1776,19 @@ class TestExtractMermaidBlocksNoExpand:
         assert "A-->B" in blocks[0]
 
 
-class TestExtractMermaidBlocksRuntimeErrorPropagation:
-    """Covers extract_mermaid_blocks(): RuntimeError from _expand_snippet propagates."""
+class TestExtractMermaidBlocksExpansionErrorPropagation:
+    """Covers extract_mermaid_blocks(): RuntimeError from the expand_snippets pre-pass propagates.
 
-    def test_runtime_error_propagates_from_expand_snippet(self, tmp_path):
+    The expansion happens in extract_mermaid_blocks before extraction, so the
+    missing target is resolved there; the test deliberately does not call
+    _expand_snippet (that path has its own tests in
+    TestExpandSnippetFileRead / TestExpandSnippetsUnexpandable).
+    """
+
+    def test_runtime_error_propagates_from_expand_snippets_pre_pass(self, tmp_path):
         md = tmp_path / "page.md"
         md.write_text('```mermaid\n--8<-- "missing.mmd"\n```\n', encoding="utf-8")
-        with pytest.raises(RuntimeError):
+        with pytest.raises(RuntimeError, match="file not found"):
             mermaid_discovery.extract_mermaid_blocks(str(md), snippet_base=tmp_path)
 
 
@@ -610,10 +1802,9 @@ class TestValidateBlockNonZeroReturnCode:
             args=[], returncode=1, stdout="", stderr="syntax error"
         )
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", return_value=mock_result),
         ):
-            mock_cfg.exists.return_value = False
             ok, err = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is False
         assert "syntax error" in err
@@ -629,31 +1820,31 @@ class TestValidateBlockStderrEmptyStdoutPresent:
             args=[], returncode=1, stdout="parse error: unexpected token", stderr=""
         )
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", return_value=mock_result),
         ):
-            mock_cfg.exists.return_value = False
             ok, err = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is False
         assert err == "parse error: unexpected token"
 
-    def test_stderr_empty_stdout_present_is_printed_by_run(self, capsys):
+    def test_stderr_empty_stdout_present_is_printed_by_run(self, tmp_path, capsys):
         import subprocess
 
         mock_result = subprocess.CompletedProcess(
             args=[], returncode=1, stdout="syntax error", stderr=""
         )
+        page = tmp_path / "docs-test.md"
+        page.write_text("```mermaid\ngraph TD\n  A --> B\n```\n", encoding="utf-8")
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", return_value=mock_result),
             patch(
-                "validate_mermaid.extract_mermaid_blocks",
+                "validate_mermaid.extract_mermaid_blocks_from_content",
                 return_value=["graph TD\n  A --> B\n"],
             ),
-            patch("validate_mermaid.Path.is_file", return_value=True),
         ):
-            mock_cfg.exists.return_value = False
-            validate_mermaid.run(["docs/test.md"])
+            validate_mermaid.run([str(page)])
         captured = capsys.readouterr()
         assert "syntax error" in captured.out
         assert "Diagram 1: FAIL" in captured.out
@@ -687,10 +1878,9 @@ class TestValidateBlockRetryCountEnv:
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", side_effect=_fail_once_then_succeed),
         ):
-            mock_cfg.exists.return_value = False
             ok, _ = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is True
         assert len(attempts) == 2
@@ -725,11 +1915,10 @@ class TestValidateBlockRetryDelayEnv:
             return None
 
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", side_effect=_fail_once_then_succeed),
             patch("time.sleep", fake_sleep),
         ):
-            mock_cfg.exists.return_value = False
             ok, _ = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is True
         assert len(attempts) == 2
@@ -754,10 +1943,9 @@ class TestValidateBlockRetryCountCustom:
 
         with (
             patch.dict("mermaid_validation.os.environ", {"MMDC_RETRY_COUNT": "0"}),
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", side_effect=_always_fail),
         ):
-            mock_cfg.exists.return_value = False
             ok, err = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is False
         assert len(attempts) == 1
@@ -784,10 +1972,9 @@ class TestValidateBlockRetryCountCustom:
 
         with (
             patch.dict("mermaid_validation.os.environ", {"MMDC_RETRY_COUNT": "2"}),
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", side_effect=_fail_twice_then_succeed),
         ):
-            mock_cfg.exists.return_value = False
             ok, _ = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is True
         assert len(attempts) == 3  # 2 retries + 1 initial = 3 total
@@ -805,10 +1992,9 @@ class TestValidateBlockNoRetryOnFileNotFoundError:
             raise FileNotFoundError("mmdc not found")
 
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", side_effect=_raise_file_not_found),
         ):
-            mock_cfg.exists.return_value = False
             ok, err = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is False
         assert err == "mmdc binary not found on PATH"
@@ -845,11 +2031,10 @@ class TestValidateBlockRetryDelayCustom:
 
         with (
             patch.dict("mermaid_validation.os.environ", {"MMDC_RETRY_DELAY_SECONDS": "5"}),
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", side_effect=_fail_once_then_succeed),
             patch("time.sleep", fake_sleep),
         ):
-            mock_cfg.exists.return_value = False
             ok, _ = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is True
         assert len(attempts) == 2
@@ -878,10 +2063,9 @@ class TestValidateBlockRetryOnlyTransient:
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", side_effect=_timeout_once_then_succeed),
         ):
-            mock_cfg.exists.return_value = False
             ok, _ = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is True
         assert len(attempts) == 2
@@ -909,10 +2093,9 @@ class TestValidateBlockRetryOnlyTransient:
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.subprocess.run", side_effect=_degenerate_once_then_succeed),
         ):
-            mock_cfg.exists.return_value = False
             ok, _ = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
         assert ok is True
         assert len(attempts) == 2
@@ -936,10 +2119,9 @@ class TestValidateMmdFile:
         mmd = tmp_path / "flow.mmd"
         mmd.write_text("flowchart LR\n  A-->B\n", encoding="utf-8")
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.validate_block", return_value=(True, "")),
         ):
-            mock_cfg.exists.return_value = False
             result = mermaid_validation._validate_mmd_file(str(mmd), tmp_path)
         assert result == 0
 
@@ -947,17 +2129,19 @@ class TestValidateMmdFile:
         mmd = tmp_path / "flow.mmd"
         mmd.write_text("flowchart LR\n  A-->B\n", encoding="utf-8")
         with (
-            patch("mermaid_validation.PUPPETEER_CONFIG") as mock_cfg,
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
             patch("mermaid_validation.validate_block", return_value=(False, "bad diagram")),
         ):
-            mock_cfg.exists.return_value = False
             result = mermaid_validation._validate_mmd_file(str(mmd), tmp_path)
         assert result == 1
 
     def test_returns_1_on_read_error(self, tmp_path):
         mmd = tmp_path / "flow.mmd"
         mmd.write_text("flowchart LR\n  A-->B\n", encoding="utf-8")
-        with patch("mermaid_validation.Path.read_text", side_effect=OSError("perm denied")):
+        status = RegularFileStatus(
+            mmd, RegularFileReason.UNSTATABLE, f"cannot read {mmd}: perm denied"
+        )
+        with patch("mermaid_validation.read_regular_file", return_value=(None, status)):
             result = mermaid_validation._validate_mmd_file(str(mmd), tmp_path)
         assert result == 1
 
@@ -981,6 +2165,51 @@ class TestRunWithMmdFile:
         assert result == 0
 
 
+class TestStandaloneMmdRepoRootPolicy:
+    """A standalone .mmd input follows the same repository-root policy as Markdown.
+
+    Regression: the .mmd branch skipped containment, so a valid diagram outside
+    the repository root was validated while the documented contract said any
+    file outside the root is a fatal error.  The CLI and
+    ``_validate_mmd_file`` now share one guard, so both reject it before
+    reading and both report a missing path as "file not found".
+    """
+
+    def test_run_returns_1_for_a_valid_mmd_outside_the_repo_root(self, tmp_path, capsys):
+        outside = _outside_repo_root_path(tmp_path, ".mmd")
+        outside.write_text("flowchart LR\n  A-->B\n", encoding="utf-8")
+        with patch("validate_mermaid.validate_block") as mock_validate:
+            assert validate_mermaid.run([str(outside)]) == 1
+        mock_validate.assert_not_called()
+        captured = capsys.readouterr()
+        assert "outside repository root" in captured.err
+        assert str(outside) in captured.err
+
+    def test_run_validates_a_mmd_inside_the_repo_root(self, tmp_path):
+        mmd = tmp_path / "flow.mmd"
+        mmd.write_text("flowchart LR\n  A-->B\n", encoding="utf-8")
+        with (
+            patch("validate_mermaid.validate_block", return_value=(True, "")) as mock_validate,
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+        ):
+            assert validate_mermaid.run([str(mmd)]) == 0
+        mock_validate.assert_called_once()
+
+    def test_validate_mmd_file_rejects_a_valid_file_outside_the_repo_root(self, tmp_path):
+        outside = _outside_repo_root_path(tmp_path, ".mmd")
+        outside.write_text("flowchart LR\n  A-->B\n", encoding="utf-8")
+        with patch("mermaid_validation.validate_block") as mock_validate:
+            assert mermaid_validation._validate_mmd_file(str(outside), tmp_path) == 1
+        mock_validate.assert_not_called()
+
+    def test_validate_mmd_file_reports_a_missing_outside_path_as_not_found(self, tmp_path, capsys):
+        missing = _outside_repo_root_path(tmp_path, ".mmd")
+        assert mermaid_validation._validate_mmd_file(str(missing), tmp_path) == 1
+        captured = capsys.readouterr()
+        assert f"Error: file not found: {missing}" in captured.err
+        assert "outside repository root" not in captured.err
+
+
 class TestMainEntryPoint:
     """Covers validate_mermaid.main() and the __main__ guard."""
 
@@ -992,6 +2221,8 @@ class TestMainEntryPoint:
             pytest.raises(SystemExit) as exc_info,
         ):
             mock_parse.return_value.md_files = []
+            mock_parse.return_value.discover_md = False
+            mock_parse.return_value.discover_mmd = False
             validate_mermaid.main()
         assert exc_info.value.code == 0
 
@@ -1005,6 +2236,8 @@ class TestMainEntryPoint:
             pytest.raises(SystemExit),
         ):
             mock_parse.return_value.md_files = []
+            mock_parse.return_value.discover_md = False
+            mock_parse.return_value.discover_mmd = False
             mock_discover.return_value = ([], [])
             validate_mermaid.main()
         mock_discover.assert_called_once()
@@ -1275,6 +2508,36 @@ class TestDeterministicOrdering:
             < out.index("Diagram 3: PASS")
         )
 
+    def test_run_reports_an_empty_file_at_its_input_position(self, tmp_path, capsys):
+        """An empty Markdown file renders inline, not before every result.
+
+        Regression: ``_render_output`` printed all empty-file headers first, so
+        ``run([good.md, empty.md])`` reported the empty file before the file
+        that produced the diagram, contradicting the documented original order.
+        """
+        import validate_mermaid
+
+        good = tmp_path / "good.md"
+        good.write_text("```mermaid\ngraph TD\n  A --> B\n```\n", encoding="utf-8")
+        empty = tmp_path / "empty.md"
+        empty.write_text("", encoding="utf-8")
+        block = "graph TD\n  A --> B\n"
+
+        with (
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+            patch(
+                "validate_mermaid.extract_mermaid_blocks_from_content",
+                side_effect=[[block], []],
+            ),
+            patch("validate_mermaid.validate_block", return_value=(True, "")),
+        ):
+            assert validate_mermaid.run([str(good), str(empty)]) == 0
+
+        captured = capsys.readouterr()
+        assert captured.out.index("Found 1 mermaid diagram(s) in") < captured.out.index(
+            "Found 0 mermaid diagram(s) in"
+        )
+
 
 class TestFailureAggregation:
     """Tests for failure aggregation and .mmd file handling.
@@ -1283,14 +2546,18 @@ class TestFailureAggregation:
     non-zero exit code, not a silently swallowed aggregate.
     """
 
-    def test_failure_aggregation(self, capsys):
+    def test_failure_aggregation(self, tmp_path, capsys):
         """Two failing diagrams in two files produce per-file summaries and exit code 1."""
         import validate_mermaid
 
+        file1 = tmp_path / "file1.md"
+        file1.write_text("```mermaid\ngraph TD\n  A --> B\n```\n", encoding="utf-8")
+        file2 = tmp_path / "file2.md"
+        file2.write_text("```mermaid\ngraph LR\n  C --> D\n```\n", encoding="utf-8")
         with (
-            patch("validate_mermaid.Path.is_file", return_value=True),
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
             patch(
-                "validate_mermaid.extract_mermaid_blocks",
+                "validate_mermaid.extract_mermaid_blocks_from_content",
                 side_effect=[
                     ["graph TD\n  A --> B\n"],
                     ["graph LR\n  C --> D\n"],
@@ -1301,7 +2568,7 @@ class TestFailureAggregation:
                 side_effect=[(False, "syntax error"), (False, "unknown identifier")],
             ),
         ):
-            result = validate_mermaid.run(["file1.md", "file2.md"])
+            result = validate_mermaid.run([str(file1), str(file2)])
 
         captured = capsys.readouterr()
         out = captured.out
@@ -1330,3 +2597,126 @@ class TestFailureAggregation:
         captured = capsys.readouterr()
         assert "Diagram: FAIL" in captured.out
         assert "render error" in captured.out
+        # The standalone diagram result must identify its source file.
+        assert f"Validating standalone diagram: {mmd_file}" in captured.out
+
+    def test_valid_standalone_mmd_file_prints_its_source_path(self, tmp_path, capsys):
+        """The passing standalone .mmd result also names the file it came from."""
+        import validate_mermaid
+
+        mmd_file = tmp_path / "flow.mmd"
+        mmd_file.write_text("flowchart LR\n  A-->B\n", encoding="utf-8")
+
+        with (
+            patch("validate_mermaid.validate_block", return_value=(True, "")),
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+        ):
+            result = validate_mermaid.run([str(mmd_file)])
+
+        assert result == 0
+        captured = capsys.readouterr()
+        assert f"Validating standalone diagram: {mmd_file}" in captured.out
+        assert "Diagram: PASS" in captured.out
+
+
+class TestRunContinuesAfterUnusableInput:
+    """A bad input must not abort the run before the results phase."""
+
+    def test_valid_file_is_validated_when_another_input_is_missing(self, tmp_path, capsys):
+        """A missing input is one error, not a reason to skip every other file."""
+        good = tmp_path / "good.md"
+        good.write_text("```mermaid\ngraph TD\n  A --> B\n```\n", encoding="utf-8")
+        missing = tmp_path / "missing.mmd"
+
+        with (
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+            patch("validate_mermaid.validate_block", return_value=(True, "")) as mock_validate,
+        ):
+            result = validate_mermaid.run([str(good), str(missing)])
+
+        captured = capsys.readouterr()
+        assert result == 1
+        # The valid diagram was validated and rendered, not silently skipped,
+        # and the summary line arrived (regression: discovery aborted before
+        # the results phase, so only the "Found ..." headers were printed).
+        assert "Diagram 1: PASS" in captured.out
+        assert str(good) in captured.out
+        assert "All 1 diagram(s) passed." in captured.out
+        # The unusable input is reported after the results and fails the run.
+        assert "1 input error(s)" in captured.err
+        assert f"Error: file not found: {missing}" in captured.err
+        mock_validate.assert_called_once()
+
+    def test_valid_file_is_validated_when_another_input_is_a_directory(self, tmp_path, capsys):
+        good = tmp_path / "good.md"
+        good.write_text("```mermaid\ngraph TD\n  A --> B\n```\n", encoding="utf-8")
+        bad_dir = tmp_path / "not-a-file.md"
+        bad_dir.mkdir()
+
+        with (
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+            patch("validate_mermaid.validate_block", return_value=(True, "")),
+        ):
+            result = validate_mermaid.run([str(good), str(bad_dir)])
+
+        captured = capsys.readouterr()
+        assert result == 1
+        assert "Diagram 1: PASS" in captured.out
+        assert f"Error: not a regular file: {bad_dir}" in captured.err
+
+    def test_broken_snippet_error_names_the_markdown_file(self, tmp_path, capsys):
+        """The expansion error summary names the document, not just the snippet."""
+        broken = tmp_path / "broken.md"
+        broken.write_text(
+            '```mermaid\ngraph TD\n  A --> B\n```\n--8<-- "missing/diagram.mmd"\n',
+            encoding="utf-8",
+        )
+
+        with (
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+            patch("validate_mermaid.validate_block", return_value=(True, "")),
+        ):
+            assert validate_mermaid.run([str(broken)]) == 1
+
+        captured = capsys.readouterr()
+        # The summary must point at the document to fix, not only at the
+        # snippet inside it (one error line, prefixed with the source path).
+        assert f"Error: {broken}:" in captured.err
+        assert "missing/diagram.mmd" in captured.err
+
+    def test_broken_snippet_include_does_not_block_other_files(self, tmp_path, capsys):
+        """A document whose snippet include is missing is skipped, not fatal."""
+        good = tmp_path / "good.md"
+        good.write_text("```mermaid\ngraph TD\n  A --> B\n```\n", encoding="utf-8")
+        broken = tmp_path / "broken.md"
+        broken.write_text(
+            '--8<-- "missing/diagram.mmd"\n\n```mermaid\ngraph TD\n  C --> D\n```\n',
+            encoding="utf-8",
+        )
+
+        with (
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+            patch("validate_mermaid.validate_block", return_value=(True, "")),
+        ):
+            result = validate_mermaid.run([str(good), str(broken)])
+
+        captured = capsys.readouterr()
+        assert result == 1
+        assert "Diagram 1: PASS" in captured.out
+        assert str(good) in captured.out
+        assert "1 input error(s)" in captured.err
+        assert "missing/diagram.mmd" in captured.err
+
+    def test_file_header_is_printed_once(self, tmp_path, capsys):
+        """The 'Found N mermaid diagram(s)' header must not be printed twice."""
+        md = tmp_path / "page.md"
+        md.write_text("```mermaid\ngraph TD\n  A --> B\n```\n", encoding="utf-8")
+
+        with (
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+            patch("validate_mermaid.validate_block", return_value=(True, "")),
+        ):
+            validate_mermaid.run([str(md)])
+
+        captured = capsys.readouterr()
+        assert captured.out.count("Found 1 mermaid diagram(s) in") == 1
