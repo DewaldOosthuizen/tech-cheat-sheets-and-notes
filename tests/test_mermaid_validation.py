@@ -20,7 +20,13 @@ import mermaid_validation
 import pytest
 import validate_mermaid
 from conftest import REPO_ROOT
-from path_utils import is_regular_file, regular_file_error
+from path_utils import (
+    RegularFileReason,
+    RegularFileStatus,
+    check_regular_file,
+    is_regular_file,
+    regular_file_error,
+)
 
 MAKEFILE = REPO_ROOT / "Makefile"
 RELEASE_YML = REPO_ROOT / ".github" / "workflows" / "release.yml"
@@ -350,6 +356,47 @@ class TestPathUtils:
         assert error is not None
         assert error.startswith(f"cannot stat path: {first}:")
         assert "Too many levels of symbolic links" in error
+
+
+class TestRegularFileStatus:
+    """Structured reasons: callers branch on the reason, not on message text."""
+
+    def test_regular_file_reports_ok(self, tmp_path):
+        regular = tmp_path / "diagram.mmd"
+        regular.write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        status = check_regular_file(regular)
+        assert status.reason is RegularFileReason.OK
+        assert status.detail is None
+
+    def test_directory_reports_not_regular(self, tmp_path):
+        directory = tmp_path / "diagrams"
+        directory.mkdir()
+        status = check_regular_file(directory)
+        assert status.reason is RegularFileReason.NOT_REGULAR
+        assert status.detail == f"not a regular file: {directory}"
+
+    def test_missing_path_reports_not_found(self, tmp_path):
+        missing = tmp_path / "missing.mmd"
+        status = check_regular_file(missing)
+        assert status.reason is RegularFileReason.NOT_FOUND
+        assert status.detail == f"file not found: {missing}"
+
+    def test_null_byte_reports_unstatable(self):
+        """An embedded null byte is a stat failure, not 'not found' or 'not regular'."""
+        status = check_regular_file("\0")
+        assert status.reason is RegularFileReason.UNSTATABLE
+        assert "cannot stat path" in status.detail
+
+    def test_legacy_helpers_still_return_the_same_messages(self, tmp_path):
+        regular = tmp_path / "diagram.mmd"
+        regular.write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        assert regular_file_error(regular) is None
+        assert is_regular_file(regular) is True
+
+        directory = tmp_path / "diagrams"
+        directory.mkdir()
+        assert regular_file_error(directory) == f"not a regular file: {directory}"
+        assert is_regular_file(directory) is False
 
 
 class TestInputGuardsRejectDirectories:
@@ -733,6 +780,58 @@ class TestPuppeteerConfigRejectsNonRegularFiles:
         assert "PUPPETEER_CONFIG is not a regular file" in message
         assert attempts == []
 
+    def test_run_mmdc_uses_the_structured_reason_not_the_legacy_message(self, tmp_path):
+        """A reworded regular_file_error() must not change the fail-closed decision."""
+
+        config_dir = tmp_path / "puppeteer-config.json"
+        config_dir.mkdir()
+        status = RegularFileStatus(
+            config_dir, RegularFileReason.NOT_REGULAR, f"not a regular file: {config_dir}"
+        )
+
+        with (
+            patch("mermaid_validation.PUPPETEER_CONFIG", config_dir),
+            patch("mermaid_validation.check_regular_file", return_value=status),
+            # The legacy formatter now disagrees with the structured reason.
+            patch("mermaid_validation.regular_file_error", return_value=None),
+            patch("mermaid_validation.subprocess.run") as mock_run,
+        ):
+            ok, message = mermaid_validation._run_mmdc("graph TD\n  A --> B\n", 30)
+
+        assert ok is False
+        assert "PUPPETEER_CONFIG is not a regular file" in message
+        mock_run.assert_not_called()
+
+    def test_validate_block_retries_when_the_message_looks_config_related_but_it_is_not(
+        self, tmp_path
+    ):
+        """stderr text must not drive the retry decision (the config is fine)."""
+        import subprocess
+
+        attempts = []
+
+        def _fail_once_then_succeed(cmd, **kwargs):
+            attempts.append(cmd)
+            if len(attempts) == 1:
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=1,
+                    stdout="",
+                    stderr="PUPPETEER_CONFIG is not a regular file: stale",
+                )
+            out_path = Path(cmd[cmd.index("--input") + 1]).with_suffix(".svg")
+            out_path.write_bytes(b"<svg>" + b"x" * 200 + b"</svg>")
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with (
+            patch("mermaid_validation.PUPPETEER_CONFIG", _MISSING_CONFIG),
+            patch("mermaid_validation.subprocess.run", side_effect=_fail_once_then_succeed),
+        ):
+            ok, _ = validate_mermaid.validate_block(1, "graph TD\n  A --> B\n")
+
+        assert ok is True
+        assert len(attempts) == 2
+
 
 class TestParseArgs:
     """Tests for parse_args() in isolation — covers CLI argument parsing."""
@@ -1113,6 +1212,9 @@ class TestExpandSnippetFileRead:
         with pytest.raises(RuntimeError, match="not a regular file"):
             mermaid_discovery._expand_snippet(block, tmp_path)
 
+    def test_returns_none_for_a_non_directive_block(self, tmp_path):
+        assert mermaid_discovery._expand_snippet("graph TD\n  A --> B\n", tmp_path) is None
+
 
 class TestExpandSnippetsUnexpandable:
     """Covers expand_snippets(): unexpandable directives raise (AC-3)."""
@@ -1223,6 +1325,45 @@ class TestExpandSnippetsRejectsTraversal:
         directive = '--8<-- "../../../../etc/passwd"'
         with pytest.raises(RuntimeError, match="escapes base directory"):
             mermaid_discovery.expand_snippets(directive, tmp_path)
+
+
+class TestSnippetPathUnresolvable:
+    """An embedded null in a directive path must fail closed with RuntimeError.
+
+    ``Path.resolve()`` rejects a NUL before any filesystem access, so the
+    resolve step is guarded and mapped to the same RuntimeError contract as
+    every other unexpandable snippet — a ValueError would escape the CLI's
+    ``except RuntimeError`` and produce a traceback instead of exit 1.
+    """
+
+    def test_expand_snippets_raises_for_a_null_byte_directive(self, tmp_path):
+        with pytest.raises(RuntimeError, match="Cannot resolve snippet path"):
+            mermaid_discovery.expand_snippets('--8<-- "bad\0name.mmd"', tmp_path)
+
+    def test_expand_snippet_raises_for_a_null_byte_directive(self, tmp_path):
+        with pytest.raises(RuntimeError, match="Cannot resolve snippet path"):
+            mermaid_discovery._expand_snippet('--8<-- "bad\0name.mmd"', tmp_path)
+
+    def test_extract_mermaid_blocks_raises_runtime_error_for_a_null_byte_snippet(self, tmp_path):
+        page = tmp_path / "page.md"
+        page.write_text('```mermaid\n--8<-- "bad\0name.mmd"\n```\n', encoding="utf-8")
+        with pytest.raises(RuntimeError, match="Cannot resolve snippet path"):
+            mermaid_discovery.extract_mermaid_blocks(str(page), snippet_base=tmp_path)
+
+    def test_run_returns_1_without_a_traceback_for_a_null_byte_snippet(self, tmp_path, capsys):
+        page = tmp_path / "page.md"
+        page.write_text(
+            '```mermaid\ngraph TD\n  A --> B\n```\n--8<-- "bad\0name.mmd"\n',
+            encoding="utf-8",
+        )
+        with (
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+            patch("mermaid_discovery._repo_root", return_value=tmp_path),
+        ):
+            assert validate_mermaid.run([str(page)]) == 1
+        captured = capsys.readouterr()
+        assert "Cannot resolve snippet path" in captured.err
+        assert "Traceback" not in captured.err
 
 
 class TestExtractMermaidBlocksNoExpand:

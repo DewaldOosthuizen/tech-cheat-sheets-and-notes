@@ -50,7 +50,13 @@ import tempfile
 import time
 from pathlib import Path
 
-from path_utils import is_regular_file, regular_file_error
+from path_utils import (
+    RegularFileReason,
+    RegularFileStatus,
+    check_regular_file,
+    is_regular_file,
+    regular_file_error,
+)
 
 _default_puppeteer_config = Path(tempfile.gettempdir()) / "puppeteer-config.json"
 PUPPETEER_CONFIG = Path(os.environ.get("PUPPETEER_CONFIG_FILE", str(_default_puppeteer_config)))
@@ -69,6 +75,12 @@ def validate_block(index, diagram_src, timeout: int | None = None):
         timeout = int(os.environ.get("MMDC_TIMEOUT_SECONDS", "60"))
     retry_count = int(os.environ.get("MMDC_RETRY_COUNT", "1"))
     retry_delay = int(os.environ.get("MMDC_RETRY_DELAY_SECONDS", "2"))
+    # A non-regular Puppeteer config is a deterministic misconfiguration, so
+    # fail before spawning mmdc.  The decision comes from the structured reason,
+    # not from stderr text.
+    config_failure = _puppeteer_config_failure(check_regular_file(PUPPETEER_CONFIG))
+    if config_failure is not None:
+        return False, config_failure
     last_error: str = ""
     for attempt in range(retry_count + 1):
         if attempt > 0:
@@ -80,10 +92,16 @@ def validate_block(index, diagram_src, timeout: int | None = None):
         # FileNotFoundError is permanent — do not retry.
         if "mmdc binary not found on PATH" in stderr:
             return False, stderr
-        # A non-regular Puppeteer config is a deterministic misconfiguration.
-        if "PUPPETEER_CONFIG is not a regular file" in stderr:
-            return False, stderr
+        # A non-regular Puppeteer config is rejected before the loop by the
+        # structured check above, so no other message here is permanent.
     return False, last_error
+
+
+def _puppeteer_config_failure(status: RegularFileStatus) -> str | None:
+    """Return a message when *status* reports a non-regular Puppeteer config."""
+    if status.reason is RegularFileReason.NOT_REGULAR:
+        return f"PUPPETEER_CONFIG is not a regular file: {status.path}"
+    return None
 
 
 def _run_mmdc(diagram_src: str, timeout: int) -> tuple[bool, str]:
@@ -100,17 +118,20 @@ def _run_mmdc(diagram_src: str, timeout: int) -> tuple[bool, str]:
         # directory, FIFO, socket or device must never reach mmdc (a FIFO would
         # block, a directory would fail with a confusing error).  A missing or
         # unstat-able path simply means "no config"; a stat failure is warned
-        # about rather than hidden.
-        config_error = regular_file_error(PUPPETEER_CONFIG)
-        if config_error is None:
+        # about rather than hidden.  The branch is selected by the structured
+        # reason, not by the text of regular_file_error().
+        config = check_regular_file(PUPPETEER_CONFIG)
+        if config.reason is RegularFileReason.OK:
             cmd += ["--puppeteerConfigFile", str(PUPPETEER_CONFIG)]
-        elif config_error.startswith("not a regular file:"):
-            return False, f"PUPPETEER_CONFIG is not a regular file: {PUPPETEER_CONFIG}"
-        elif config_error.startswith("cannot stat path:"):
-            print(
-                f"Warning: ignoring PUPPETEER_CONFIG ({config_error}); rendering without it",
-                file=sys.stderr,
-            )
+        else:
+            failure = _puppeteer_config_failure(config)
+            if failure is not None:
+                return False, failure
+            if config.reason is RegularFileReason.UNSTATABLE:
+                print(
+                    f"Warning: ignoring PUPPETEER_CONFIG ({config.detail}); rendering without it",
+                    file=sys.stderr,
+                )
         result = subprocess.run(
             cmd,
             capture_output=True,

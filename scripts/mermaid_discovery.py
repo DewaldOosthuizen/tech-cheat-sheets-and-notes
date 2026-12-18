@@ -46,6 +46,45 @@ def _extract_from_text(text: str) -> list[str]:
     return pattern.findall(text)
 
 
+def _resolve_snippet_path(base_dir: Path, rel_path: str) -> Path:
+    """Resolve *rel_path* against *base_dir* and enforce the containment guard.
+
+    Raises ``RuntimeError`` when the path cannot be resolved — for example an
+    embedded null byte, which ``Path.resolve`` rejects before any filesystem
+    access — or when it escapes *base_dir*.
+    """
+    try:
+        base_abs = base_dir.resolve()
+        abs_path = (base_dir / rel_path).resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise RuntimeError(
+            f"Cannot resolve snippet path {rel_path!r} under {base_dir}: {exc}"
+        ) from exc
+    if not abs_path.is_relative_to(base_abs):
+        raise RuntimeError(f"Snippet path escapes base directory: {abs_path}")
+    return abs_path
+
+
+def _read_snippet(base_dir: Path, rel_path: str) -> str:
+    """Read and return the content of the snippet referenced by *rel_path*.
+
+    Resolves the path against *base_dir*, enforces that it stays inside
+    *base_dir*, and requires it to be a regular file before opening it, so a
+    directory, FIFO, socket or device can never block or raise a raw OSError.
+    Both snippet expansion paths (the substitution loop in
+    :func:`expand_snippets` and :func:`_expand_snippet`) go through here, so
+    the regular-file guard cannot drift between them.
+    """
+    abs_path = _resolve_snippet_path(base_dir, rel_path)
+    error = regular_file_error(abs_path)
+    if error is not None:
+        raise RuntimeError(error)
+    try:
+        return abs_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RuntimeError(f"Cannot read snippet file {abs_path}: {exc}") from exc
+
+
 def _expand_snippet(block_src: str, base_dir: Path) -> str | None:
     """If *block_src* is a snippet directive, return the referenced file's
     content.  Returns *None* if *block_src* is not a snippet directive.
@@ -54,24 +93,15 @@ def _expand_snippet(block_src: str, base_dir: Path) -> str | None:
     mkdocs.yml (default: ``docs/``), NOT the Markdown file's parent directory.
 
     Raises ``RuntimeError`` if the referenced file cannot be read, is missing,
-    or is not a regular file (a directory, FIFO, socket or device would
-    otherwise block or raise a raw OSError on read).
+    is not a regular file (a directory, FIFO, socket or device would
+    otherwise block or raise a raw OSError on read), or cannot be resolved
+    (e.g. an embedded null byte).
     """
     stripped = block_src.strip()
     m = _FENCE_SNIPPET_RE.match(stripped)
     if not m:
         return None
-    rel_path = m.group(1)
-    abs_path = (base_dir / rel_path).resolve()
-    if not abs_path.is_relative_to(base_dir.resolve()):
-        raise RuntimeError(f"Snippet path escapes base directory: {abs_path}")
-    error = regular_file_error(abs_path)
-    if error is not None:
-        raise RuntimeError(error)
-    try:
-        return abs_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise RuntimeError(f"Cannot read snippet file {abs_path}: {exc}") from exc
+    return _read_snippet(base_dir, m.group(1))
 
 
 _SNIPPET_RE = re.compile(r"""--8<--\s+["']([^"']+)["']""")
@@ -88,25 +118,16 @@ def expand_snippets(text: str, base: Path | None = None) -> str:
     Expansion is applied recursively until the text stabilises or
     _MAX_EXPAND_DEPTH passes are exhausted.  A directive that cannot be
     expanded — missing target, non-regular target (a directory, FIFO, socket
-    or device) or path traversal — raises ``RuntimeError`` instead of being
-    left unexpanded: silently skipping it would let validation pass without
+    or device), path traversal, or an unresolvable path such as one containing
+    an embedded null byte — raises ``RuntimeError`` instead of being left
+    unexpanded: silently skipping it would let validation pass without
     checking the referenced diagram.
     """
     if base is None:
         base = _repo_root() / "docs"
 
     def _replace(m: re.Match) -> str:
-        rel = m.group(1)
-        abs_path = (base / rel).resolve()
-        if not abs_path.is_relative_to(base.resolve()):
-            raise RuntimeError(f"Snippet path escapes base directory: {abs_path}")
-        error = regular_file_error(abs_path)
-        if error is not None:
-            raise RuntimeError(error)
-        try:
-            return abs_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            raise RuntimeError(f"Cannot read snippet file {abs_path}: {exc}") from exc
+        return _read_snippet(base, m.group(1))
 
     for _ in range(_MAX_EXPAND_DEPTH):
         expanded = _SNIPPET_RE.sub(_replace, text)
@@ -139,9 +160,11 @@ def extract_mermaid_blocks(
     The function also performs a pre-pass to expand top-level snippet directives
     (e.g. ``--8<-- "azure/diagrams/networking/decision-flow.mmd"`` inside a section
     snippet file) before extracting mermaid blocks.  Expansion is strict: a
-    directive that cannot be resolved (missing or non-regular target, or path
-    traversal) raises ``RuntimeError`` here, so the document is never validated
-    with an include silently skipped.
+    directive that cannot be resolved (missing or non-regular target, path
+    traversal, or an unresolvable path such as an embedded null byte) raises
+    ``RuntimeError`` here, so the document is never validated with an include
+    silently skipped.  Blocks are extracted from the fully expanded text, so a
+    second per-block expansion would be redundant.
 
     *snippet_base* controls the root directory used to resolve snippet paths.
     It must match the ``base_path`` entry in the ``pymdownx.snippets``
@@ -170,17 +193,12 @@ def extract_mermaid_blocks(
     if do_expand_snippets:
         # Pre-pass: expand file-level snippet includes (section snippets, etc.)
         # so that mermaid fences inside those included files are visible.
+        # Expansion is strict: a directive that cannot be resolved (missing or
+        # non-regular target, path traversal, or an unresolvable path such as an
+        # embedded null byte) raises RuntimeError here, so the document is never
+        # validated with an include silently skipped.
         content = expand_snippets(content, snippet_base)
-
-    raw_blocks = _extract_from_text(content)
-    if not do_expand_snippets:
-        return raw_blocks
-
-    expanded: list[str] = []
-    for block in raw_blocks:
-        resolved = _expand_snippet(block, snippet_base)
-        expanded.append(resolved if resolved is not None else block)
-    return expanded
+    return _extract_from_text(content)
 
 
 def discover_files() -> tuple[list[str], list[str]]:

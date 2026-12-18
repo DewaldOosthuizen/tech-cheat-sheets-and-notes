@@ -111,7 +111,9 @@ class TestExistenceCheckInvariant:
     # Every existence decision site routes through one of these shared
     # path_utils helpers: the predicate for pure checks, the guard that also
     # produces the error message for input rejection.
-    GUARD_HELPERS: ClassVar[frozenset[str]] = frozenset({"is_regular_file", "regular_file_error"})
+    GUARD_HELPERS: ClassVar[frozenset[str]] = frozenset(
+        {"is_regular_file", "regular_file_error", "check_regular_file"}
+    )
     RAW_PREDICATES: ClassVar[frozenset[str]] = frozenset({"exists", "is_file", "is_dir"})
     OS_PATH_CALLS: ClassVar[frozenset[str]] = frozenset(
         {"os.path.exists", "os.path.isfile", "os.path.isdir"}
@@ -325,4 +327,8 @@ class TestOwningModuleLookupRule:
         source = inspect.getsource(mermaid_discovery.extract_mermaid_blocks)
         assert "expand_snippets" in source
         assert "_extract_from_text" in source
-        assert "_expand_snippet" in source
+        # The pre-pass expands every directive, so a per-block second pass would
+        # be dead code and would duplicate the regular-file guard.  This
+        # assertion fails if that dead loop is reintroduced.
+        assert "for block in raw_blocks" not in source
+        assert "_expand_snippet(block" not in source
