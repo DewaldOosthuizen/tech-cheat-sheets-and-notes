@@ -359,6 +359,15 @@ class TestExpandSnippetsRecursive:
         blocks = extract_mermaid_blocks_from_content(indented_example)
         assert blocks == []
 
+    @pytest.mark.parametrize("indent", [1, 2, 3])
+    def test_extraction_includes_valid_indented_mermaid_fence(self, indent: int) -> None:
+        """One-to-three leading spaces are valid fenced-block indentation."""
+        from mermaid_discovery import extract_mermaid_blocks_from_content
+
+        spaces = " " * indent
+        document = f"{spaces}```mermaid\ngraph TD\n  A --> B\n{spaces}```\n"
+        assert extract_mermaid_blocks_from_content(document) == ["graph TD\n  A --> B\n"]
+
     def test_real_mermaid_fence_body_is_still_expanded(self, tmp_path) -> None:
         """A real mermaid fence whose body is a single directive is expanded."""
         import validate_mermaid

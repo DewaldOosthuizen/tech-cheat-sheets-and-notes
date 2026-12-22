@@ -26,14 +26,14 @@ from path_utils import is_regular_file, read_regular_file
 #   --8<-- 'path/to/file.mmd'
 _FENCE_SNIPPET_RE = re.compile(r"""^--8<--\s+["']([^"']+)["']\s*$""")
 
-# A fenced code block opener at column 0: at least three backticks, optional
-# trailing blanks, then the info string.  Only column-0 fences are code fences
-# here; an indented fence is indented code (a documentation example).
-_FENCE_OPEN_RE = re.compile(r"^(?P<fence>`{3,})[ \t]*(?P<info>[^\r\n]*)$")
+# A fenced code block opener with up to three leading spaces: at least three
+# backticks, optional trailing blanks, then the info string.  Four-space
+# indented lines are indented code, not fenced blocks.
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(?P<fence>`{3,})[ \t]*(?P<info>[^\r\n]*)$")
 
-# A closing fence: the same character, at least as long as the opener, and
-# nothing but blanks after it.
-_FENCE_CLOSE_RE = re.compile(r"^(?P<fence>`{3,})[ \t]*$")
+# A closing fence: up to three leading spaces, the same character at least as
+# long as the opener, and nothing but blanks after it.
+_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(?P<fence>`{3,})[ \t]*$")
 
 # A PyMdown Snippets directive occupying a whole line at column 0.  Anchoring
 # the match to the line and to column 0 is what keeps documentation examples
@@ -67,7 +67,7 @@ def _line_text(text: str, start: int, end: int) -> str:
 
 
 def _fenced_blocks(text: str) -> list[tuple[int, int, str, int, int]]:
-    """Locate fenced code blocks that open at column 0.
+    """Locate fenced code blocks with up to three leading spaces.
 
     Returns ``(start, end, info, body_start, body_end)`` tuples where *start*
     and *end* cover the whole block (opening fence through closing fence),
@@ -132,9 +132,10 @@ def _extract_from_text(text: str) -> list[str]:
     block or the entire unindented body of a mermaid fence, never when it is
     embedded in a diagram alongside other diagram text.
 
-    Only fences at column 0 count as code fences, and a fence nested inside
-    another fenced block is content rather than a block.  A documentation
-    example therefore cannot contribute a diagram: the indented sample in
+    Fences indented by up to three spaces count as code fences; four-space
+    indented code does not.  A fence nested inside another fenced block is
+    content rather than a block.  A documentation example therefore cannot
+    contribute a diagram: the indented sample in
     AGENTS.md is not extracted, and the ```mermaid line inside the
     ``text`` example in CONTRIBUTING.md is not extracted either.
 
@@ -250,10 +251,9 @@ def expand_snippets(text: str, base: Path | None = None) -> str:
     written and fails if it is not valid Mermaid.  Every non-mermaid fenced
     block is opaque: a directive inside one is example content, not an
     include, so a literal ``--8<-- "<section>/<slug>.mmd"`` sample nested in
-    a ``text`` fence (as in CONTRIBUTING.md) or inside an indented fence (as
-    in AGENTS.md) is left as documentation instead of being resolved as a
-    missing file.  Only fences at column 0 are code fences; indented fences
-    are indented code and are left alone as well.
+    a ``text`` fence (as in CONTRIBUTING.md) or inside a four-space-indented
+    code block (as in AGENTS.md) is left as documentation instead of being
+    resolved as a missing file.
 
     A directive that cannot be expanded — missing target, non-regular target
     (a directory, FIFO, socket or device), path traversal, or an unresolvable
