@@ -27,13 +27,13 @@ from path_utils import is_regular_file, read_regular_file
 _FENCE_SNIPPET_RE = re.compile(r"""^--8<--\s+["']([^"']+)["']\s*$""")
 
 # A fenced code block opener with up to three leading spaces: at least three
-# backticks, optional trailing blanks, then the info string.  Four-space
-# indented lines are indented code, not fenced blocks.
-_FENCE_OPEN_RE = re.compile(r"^ {0,3}(?P<fence>`{3,})[ \t]*(?P<info>[^\r\n]*)$")
+# backticks or tildes, optional trailing blanks, then the info string.
+# Four-space indented lines are indented code, not fenced blocks.
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})[ \t]*(?P<info>[^\r\n]*)$")
 
 # A closing fence: up to three leading spaces, the same character at least as
 # long as the opener, and nothing but blanks after it.
-_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(?P<fence>`{3,})[ \t]*$")
+_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})[ \t]*$")
 
 # A PyMdown Snippets directive occupying a whole line at column 0.  Anchoring
 # the match to the line and to column 0 is what keeps documentation examples

@@ -333,6 +333,13 @@ class TestExpandSnippetsRecursive:
         )
         assert validate_mermaid.expand_snippets(nested_example) == nested_example
 
+    def test_expand_snippets_leaves_tilde_fenced_example_untouched(self) -> None:
+        """A directive inside a tilde-fenced text example is not expanded."""
+        import validate_mermaid
+
+        example = '~~~text\n--8<-- "missing/example.md"\n~~~\n'
+        assert validate_mermaid.expand_snippets(example) == example
+
     def test_expand_snippets_leaves_indented_example_fence_untouched(self) -> None:
         """A directive inside an indented (4-space) fence is not expanded.
 
