@@ -9,6 +9,7 @@ validation and CLI layers.
 
 import ctypes
 import errno
+import ntpath
 import os
 import platform
 import stat
@@ -199,14 +200,101 @@ def _open_beneath(root_fd: int, relative_path: str) -> int:
     raise OSError(error, os.strerror(error), relative_path)
 
 
-def _open_beneath_fallback(root_fd: int, relative_path: str) -> int:
-    """Open *relative_path* by walking directory descriptors from *root_fd*.
+def _normalise_windows_path(path: str) -> str:
+    """Normalize a Windows DOS/device path for case-insensitive comparison."""
+    if path.startswith("\\\\?\\UNC\\"):
+        path = "\\\\" + path[8:]
+    elif path.startswith("\\\\?\\"):
+        path = path[4:]
+    return ntpath.normcase(ntpath.normpath(path))
 
-    ``O_NOFOLLOW`` on every component prevents an intermediate or final
-    symlink from redirecting the walk outside the root.  The caller passes a
-    normalized relative path, but validate it here as well because this helper
-    is also useful independently in tests and future callers.
+
+def _windows_path_is_beneath(root: str | Path, candidate: str) -> bool:
+    """Return whether a normalized Windows path is strictly beneath *root*."""
+    normalized_root = _normalise_windows_path(os.fspath(root))
+    normalized_candidate = _normalise_windows_path(candidate)
+    try:
+        return (
+            normalized_candidate != normalized_root
+            and ntpath.commonpath((normalized_root, normalized_candidate)) == normalized_root
+        )
+    except ValueError:
+        # Different drive letters or incompatible UNC roots cannot be beneath.
+        return False
+
+
+def _open_windows_beneath(root: str | Path, relative_path: str) -> int:
+    """Open a Windows path and verify containment on its pinned file handle.
+
+    The handle is opened without FILE_SHARE_DELETE, preventing the opened file
+    from being renamed outside the root before it is read. The final path is
+    queried from that handle before returning it, so junctions and symlinks
+    escaping the root are rejected without reading their contents.
     """
+    import msvcrt
+    from ctypes import wintypes
+
+    create_file = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
+    create_file.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    )
+    create_file.restype = wintypes.HANDLE
+    handle = create_file(
+        os.path.join(os.fspath(root), relative_path),
+        0x80000000,  # GENERIC_READ
+        0x00000001 | 0x00000002,  # FILE_SHARE_READ | FILE_SHARE_WRITE
+        None,
+        3,  # OPEN_EXISTING
+        0x00000080 | 0x02000000,  # FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS
+        None,
+    )
+    invalid_handle = ctypes.c_void_p(-1).value
+    if handle == invalid_handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        get_final_path = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+        get_final_path.argtypes = (
+            wintypes.HANDLE,
+            wintypes.LPWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+        )
+        get_final_path.restype = wintypes.DWORD
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = get_final_path(msvcrt.get_osfhandle(fd), buffer, len(buffer), 0)
+        if length == 0 or length >= len(buffer):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not _windows_path_is_beneath(root, buffer.value):
+            raise OSError(errno.EXDEV, "path is not beneath allowed root", relative_path)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _open_beneath_fallback(root_fd: int | str | Path, relative_path: str) -> int:
+    """Open beneath a root using Windows handles or a POSIX descriptor walk."""
+    if os.name == "nt":
+        return _open_windows_beneath(root_fd, relative_path)
+    if not isinstance(root_fd, int):
+        raise OSError(
+            errno.ENOTSUP,
+            "secure root-contained reads require Linux openat2 or POSIX descriptors",
+            relative_path,
+        )
+
+    # ``O_NOFOLLOW`` on every component prevents an intermediate or final
+    # symlink from redirecting the walk. The caller passes a normalized relative
+    # path, but validate it here as well because this helper is also useful
+    # independently in tests and future callers.
     parts = relative_path.split("/")
     if not parts or any(part in ("", ".", "..") for part in parts):
         raise OSError(errno.EXDEV, "path is not beneath allowed root", relative_path)
@@ -260,11 +348,10 @@ def read_regular_file(
     keeps ``os.open`` from blocking on a FIFO before the descriptor is known to
     be non-regular; the descriptor is only read when fstat reports a regular
     file, so the flag has no effect on that read. When *allowed_root* is
-    supplied, path resolution and containment are enforced together relative
-    to an open root directory. Linux uses ``openat2`` when available; other
-    platforms and older kernels use a descriptor-relative walk that rejects
-    symlinks. This avoids treating a descriptor's mutable pathname as proof of
-    containment after a rename.
+    supplied, Linux uses ``openat2`` relative to an open root directory, while
+    POSIX platforms without that syscall walk descriptor-relative and reject
+    symlinks. Windows verifies the final path on a pinned file handle. These
+    approaches enforce containment before reading.
     *root_name* is used in containment error messages.
 
     Returns ``(text, status)`` where ``status.reason`` is ``OK`` exactly when
@@ -290,8 +377,11 @@ def read_regular_file(
                 part in ("", ".", "..") for part in relative_path.parts
             ):
                 raise OSError(errno.EXDEV, "path is not beneath allowed root", str(path))
-            root_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-            fd = _open_beneath(root_fd, relative_path.as_posix())
+            if os.name == "nt":
+                fd = _open_beneath_fallback(root, relative_path.as_posix())
+            else:
+                root_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                fd = _open_beneath(root_fd, relative_path.as_posix())
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return None, RegularFileStatus(
                 path, RegularFileReason.NOT_REGULAR, f"not a regular file: {path}"

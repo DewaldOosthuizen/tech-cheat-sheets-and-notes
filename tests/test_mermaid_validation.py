@@ -28,6 +28,8 @@ from path_utils import (
     RegularFileReason,
     RegularFileStatus,
     _open_beneath,
+    _open_beneath_fallback,
+    _windows_path_is_beneath,
     check_regular_file,
     is_regular_file,
     read_regular_file,
@@ -366,6 +368,32 @@ class TestPathUtils:
         content, status = read_regular_file(regular)
         assert content == "graph TD\n  A --> B\n"
         assert status.reason is RegularFileReason.OK
+
+    def test_windows_rooted_read_fallback_is_selected(self, tmp_path, monkeypatch):
+        """Windows routes rooted reads through its handle-based implementation."""
+        root = str(tmp_path)
+        opened = []
+
+        def fake_windows_open(actual_root, relative_path):
+            opened.append((actual_root, relative_path))
+            return 42
+
+        monkeypatch.setattr("path_utils.os.name", "nt")
+        monkeypatch.setattr("path_utils._open_windows_beneath", fake_windows_open)
+        assert _open_beneath_fallback(root, "docs/page.md") == 42
+        assert opened == [(root, "docs/page.md")]
+
+    @pytest.mark.parametrize(
+        ("root", "candidate", "expected"),
+        [
+            (r"C:\repo", r"\\?\C:\repo\docs\page.md", True),
+            (r"C:\repo", r"C:\repo-elsewhere\page.md", False),
+            (r"C:\repo", r"D:\repo\page.md", False),
+            (r"C:\repo", r"C:\repo", False),
+        ],
+    )
+    def test_windows_root_containment_uses_path_boundaries(self, root, candidate, expected):
+        assert _windows_path_is_beneath(root, candidate) is expected
 
     def test_rooted_read_rejects_replacement_symlink_outside_root(self, tmp_path, monkeypatch):
         """Containment is enforced during open, not by resolving an fd pathname."""
