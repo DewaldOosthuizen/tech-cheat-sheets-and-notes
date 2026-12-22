@@ -25,10 +25,12 @@ from conftest import REPO_ROOT
 from path_utils import (
     RegularFileReason,
     RegularFileStatus,
+    _open_beneath,
     check_regular_file,
     is_regular_file,
     read_regular_file,
     regular_file_error,
+    resolve_regular_file_inside_repo,
 )
 
 MAKEFILE = REPO_ROOT / "Makefile"
@@ -363,6 +365,29 @@ class TestPathUtils:
         assert content == "graph TD\n  A --> B\n"
         assert status.reason is RegularFileReason.OK
 
+    def test_rooted_read_rejects_replacement_symlink_outside_root(self, tmp_path, monkeypatch):
+        """Containment is enforced during open, not by resolving an fd pathname."""
+        root = tmp_path / "repo"
+        root.mkdir()
+        source = root / "diagram.mmd"
+        source.write_text("inside", encoding="utf-8")
+        outside = tmp_path / "outside.mmd"
+        resolved, error = resolve_regular_file_inside_repo(source, root)
+        assert error is None
+        assert resolved == source
+
+        def move_and_replace(root_fd, relative_path):
+            source.rename(outside)
+            source.symlink_to(outside)
+            return _open_beneath(root_fd, relative_path)
+
+        monkeypatch.setattr("path_utils._open_beneath", move_and_replace)
+        content, status = read_regular_file(resolved, allowed_root=root)
+
+        assert content is None
+        assert status.reason is RegularFileReason.UNSTATABLE
+        assert "Invalid cross-device link" in status.detail or "cross-device" in status.detail
+
     def test_read_regular_file_rejects_a_fifo_without_blocking(self, tmp_path):
         fifo = tmp_path / "pipe.mmd"
         if not hasattr(os, "mkfifo"):
@@ -581,26 +606,30 @@ class TestInputGuardsRejectDirectories:
         outside = tmp_path.parent / f"outside-{uuid.uuid4().hex}.md"
         outside.write_text("outside secret", encoding="utf-8")
         resolved = md.resolve()
-        real_open = os.open
 
-        def replace_before_open(path, flags, *args, **kwargs):
-            if Path(path) == resolved:
+        def replace_before_open(root_fd, relative_path):
+            if relative_path == md.name:
                 md.unlink()
                 md.symlink_to(outside)
-            return real_open(path, flags, *args, **kwargs)
+            return _open_beneath(root_fd, relative_path)
 
-        monkeypatch.setattr(os, "open", replace_before_open)
+        monkeypatch.setattr("path_utils._open_beneath", replace_before_open)
         try:
             if entrypoint == "cli":
                 work_items, errors, empty_files = validate_mermaid._discover_work_items(
                     [str(md)], tmp_path
                 )
                 assert work_items == []
-                assert errors == [f"path outside repository root: {resolved}"]
+                assert errors == [
+                    f"path outside repository root: {resolved} (Invalid cross-device link)"
+                ]
                 assert empty_files == []
             else:
                 assert mermaid_validation._validate_mmd_file(str(md), tmp_path) == 1
-                assert f"path outside repository root: {resolved}" in capsys.readouterr().err
+                assert (
+                    f"path outside repository root: {resolved} (Invalid cross-device link)"
+                    in capsys.readouterr().err
+                )
         finally:
             md.unlink(missing_ok=True)
             outside.unlink(missing_ok=True)
