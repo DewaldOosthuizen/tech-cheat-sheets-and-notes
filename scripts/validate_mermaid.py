@@ -178,7 +178,7 @@ def _discover_work_items(md_paths, repo_root):
             # A rejected input always carries a human-readable reason.
             errors.append(error or f"cannot use {path}")
             continue
-        content, status = read_regular_file(resolved)
+        content, status = read_regular_file(resolved, allowed_root=repo_root)
         if content is None:
             # Replaced between the check and the read; the descriptor guard
             # caught it.

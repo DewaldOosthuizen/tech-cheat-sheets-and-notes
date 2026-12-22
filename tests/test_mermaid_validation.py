@@ -571,6 +571,40 @@ class TestInputGuardsRejectDirectories:
         captured = capsys.readouterr()
         assert "cannot read boom" in captured.err
 
+    @pytest.mark.parametrize("entrypoint", ["cli", "standalone"])
+    def test_replacement_with_outside_symlink_is_rejected_before_read(
+        self, tmp_path, monkeypatch, capsys, entrypoint
+    ):
+        """Containment is checked on the opened object, not only its prior path."""
+        md = tmp_path / "page.md"
+        md.write_text("inside", encoding="utf-8")
+        outside = tmp_path.parent / f"outside-{uuid.uuid4().hex}.md"
+        outside.write_text("outside secret", encoding="utf-8")
+        resolved = md.resolve()
+        real_open = os.open
+
+        def replace_before_open(path, flags, *args, **kwargs):
+            if Path(path) == resolved:
+                md.unlink()
+                md.symlink_to(outside)
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", replace_before_open)
+        try:
+            if entrypoint == "cli":
+                work_items, errors, empty_files = validate_mermaid._discover_work_items(
+                    [str(md)], tmp_path
+                )
+                assert work_items == []
+                assert errors == [f"path outside repository root: {resolved}"]
+                assert empty_files == []
+            else:
+                assert mermaid_validation._validate_mmd_file(str(md), tmp_path) == 1
+                assert f"path outside repository root: {resolved}" in capsys.readouterr().err
+        finally:
+            md.unlink(missing_ok=True)
+            outside.unlink(missing_ok=True)
+
 
 class TestInputGuardsAcceptRegularFiles:
     """Existing regular files must still be accepted by every input guard (AC-2)."""

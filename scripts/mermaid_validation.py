@@ -229,7 +229,7 @@ def _validate_mmd_file(mmd_path: str, repo_root: Path) -> int:
     if resolved is None:
         print(f"Error: {error}", file=sys.stderr)
         return 1
-    content, status = read_regular_file(resolved)
+    content, status = read_regular_file(resolved, allowed_root=repo_root)
     if content is None:
         print(f"Error: {status.detail}", file=sys.stderr)
         return 1

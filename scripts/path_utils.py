@@ -134,12 +134,13 @@ def resolve_regular_file_inside_repo(
     Returns ``(resolved_path, None)`` when the input is usable, otherwise
     ``(None, reason)`` where *reason* is a ready-to-print error message.
 
-    The regular-file check runs before the containment check and neither step
-    opens the file, so a missing or non-regular input is reported accurately
-    (never as "outside the repository root") and a regular file outside the
-    repository root is rejected before its contents are read.  Both the CLI
-    and the standalone-file entry point use this helper so one policy applies
-    to every input path.
+    The regular-file check runs before the containment check, so a missing or
+    non-regular input is reported accurately (never as "outside the repository
+    root"). This path-based check is an early rejection only: callers must pass
+    the same root to :func:`read_regular_file`, which verifies containment on
+    the opened descriptor before reading. Both the CLI and the standalone-file
+    entry point use these helpers so a replacement between resolution and open
+    cannot escape the repository root.
     """
     input_path = Path(path)
     if not is_regular_file(input_path):
@@ -155,7 +156,11 @@ def resolve_regular_file_inside_repo(
 
 
 def read_regular_file(
-    path: str | Path, encoding: str = "utf-8"
+    path: str | Path,
+    encoding: str = "utf-8",
+    *,
+    allowed_root: str | Path | None = None,
+    root_name: str = "repository root",
 ) -> tuple[str | None, RegularFileStatus]:
     """Open *path* once and read it as text only if the descriptor is regular.
 
@@ -165,7 +170,11 @@ def read_regular_file(
     check and the open cannot swap in a FIFO, socket or device.  ``O_NONBLOCK``
     keeps ``os.open`` from blocking on a FIFO before the descriptor is known to
     be non-regular; the descriptor is only read when fstat reports a regular
-    file, so the flag has no effect on that read.
+    file, so the flag has no effect on that read. When *allowed_root* is set,
+    the opened descriptor's resolved path is checked against that root before
+    reading. Descriptor paths are obtained from the OS descriptor filesystem
+    (``/proc/self/fd`` or ``/dev/fd``); if neither is available, the read fails
+    closed rather than skipping containment verification.
 
     Returns ``(text, status)`` where ``status.reason`` is ``OK`` exactly when
     *text* is not None; otherwise *text* is None and *status* explains why the
@@ -179,6 +188,28 @@ def read_regular_file(
             return None, RegularFileStatus(
                 path, RegularFileReason.NOT_REGULAR, f"not a regular file: {path}"
             )
+        if allowed_root is not None:
+            try:
+                root = Path(allowed_root).resolve()
+                opened_path = _opened_file_path(fd)
+            except (OSError, RuntimeError, ValueError) as exc:
+                return None, RegularFileStatus(
+                    path,
+                    RegularFileReason.UNSTATABLE,
+                    f"cannot verify opened file is inside {root_name}: {exc}",
+                )
+            if opened_path is None:
+                return None, RegularFileStatus(
+                    path,
+                    RegularFileReason.UNSTATABLE,
+                    f"cannot verify opened file is inside {root_name}: {path}",
+                )
+            if not opened_path.is_relative_to(root):
+                return None, RegularFileStatus(
+                    path,
+                    RegularFileReason.UNSTATABLE,
+                    f"path outside {root_name}: {path}",
+                )
         try:
             with os.fdopen(fd, "r", encoding=encoding, closefd=True) as handle:
                 fd = None  # fdopen owns the descriptor now
@@ -197,3 +228,15 @@ def read_regular_file(
     finally:
         if fd is not None:
             os.close(fd)
+
+
+def _opened_file_path(fd: int) -> Path | None:
+    """Return the path associated with an open descriptor, if supported."""
+    for descriptor_dir in ("/proc/self/fd", "/dev/fd"):
+        try:
+            opened_path = Path(os.readlink(f"{descriptor_dir}/{fd}"))
+        except OSError:
+            continue
+        if opened_path.is_absolute():
+            return opened_path.resolve()
+    return None

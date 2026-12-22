@@ -175,7 +175,7 @@ def _resolve_snippet_path(base_dir: Path, rel_path: str) -> Path:
     return abs_path
 
 
-def _read_resolved_snippet(abs_path: Path) -> str:
+def _read_resolved_snippet(abs_path: Path, base_dir: Path) -> str:
     """Read *abs_path* (already resolved and containment-checked) as text.
 
     The descriptor guard in :func:`read_regular_file` opens the path once and
@@ -183,7 +183,9 @@ def _read_resolved_snippet(abs_path: Path) -> str:
     device is rejected without blocking; the detail string is surfaced as
     ``RuntimeError`` so callers fail closed.
     """
-    content, status = read_regular_file(abs_path)
+    content, status = read_regular_file(
+        abs_path, allowed_root=base_dir, root_name="snippet base directory"
+    )
     if content is None:
         raise RuntimeError(status.detail)
     return content
@@ -200,7 +202,7 @@ def _read_snippet(base_dir: Path, rel_path: str) -> str:
     :func:`_read_resolved_snippet`, so the regular-file guard and the decode
     error cannot drift between them.
     """
-    return _read_resolved_snippet(_resolve_snippet_path(base_dir, rel_path))
+    return _read_resolved_snippet(_resolve_snippet_path(base_dir, rel_path), base_dir)
 
 
 def _expand_snippet(block_src: str, base_dir: Path) -> str | None:
@@ -281,7 +283,7 @@ def expand_snippets(text: str, base: Path | None = None) -> str:
             )
         stack.append(abs_path)
         try:
-            return _expand(_read_resolved_snippet(abs_path))
+            return _expand(_read_resolved_snippet(abs_path, base))
         finally:
             stack.pop()
 
