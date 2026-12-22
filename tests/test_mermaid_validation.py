@@ -2618,6 +2618,25 @@ class TestFailureAggregation:
         assert f"Validating standalone diagram: {mmd_file}" in captured.out
         assert "Diagram: PASS" in captured.out
 
+    def test_multiple_standalone_mmd_results_each_name_their_source(self, tmp_path, capsys):
+        """Standalone results stay unambiguous when several .mmd files are passed."""
+        first = tmp_path / "first.mmd"
+        first.write_text("flowchart LR\n  A-->B\n", encoding="utf-8")
+        second = tmp_path / "second.mmd"
+        second.write_text("flowchart TD\n  C-->D\n", encoding="utf-8")
+
+        with (
+            patch("validate_mermaid.validate_block", return_value=(True, "")),
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+        ):
+            result = validate_mermaid.run([str(first), str(second)])
+
+        assert result == 0
+        output = capsys.readouterr().out
+        assert output.count("Validating standalone diagram:") == 2
+        assert f"Validating standalone diagram: {first}" in output
+        assert f"Validating standalone diagram: {second}" in output
+
 
 class TestRunContinuesAfterUnusableInput:
     """A bad input must not abort the run before the results phase."""
