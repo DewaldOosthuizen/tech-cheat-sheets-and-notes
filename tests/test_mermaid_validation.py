@@ -2641,6 +2641,23 @@ class TestFailureAggregation:
 class TestRunContinuesAfterUnusableInput:
     """A bad input must not abort the run before the results phase."""
 
+    def test_repeated_markdown_path_is_validated_and_rendered_once(self, tmp_path, capsys):
+        """Duplicate inputs are deduplicated before discovery and rendering."""
+        page = tmp_path / "page.md"
+        page.write_text("```mermaid\ngraph TD\n  A --> B\n```\n", encoding="utf-8")
+
+        with (
+            patch("validate_mermaid._repo_root", return_value=tmp_path),
+            patch("validate_mermaid.validate_block", return_value=(True, "")) as mock_validate,
+        ):
+            assert validate_mermaid.run([str(page), str(page)]) == 0
+
+        captured = capsys.readouterr()
+        assert captured.out.count(f"Found 1 mermaid diagram(s) in {page}") == 1
+        assert "Found 0 mermaid diagram(s)" not in captured.out
+        assert "no mermaid blocks found" not in captured.err
+        mock_validate.assert_called_once()
+
     def test_valid_file_is_validated_when_another_input_is_missing(self, tmp_path, capsys):
         """A missing input is one error, not a reason to skip every other file."""
         good = tmp_path / "good.md"

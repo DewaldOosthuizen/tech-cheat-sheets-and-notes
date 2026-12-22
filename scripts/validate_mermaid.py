@@ -355,7 +355,8 @@ def run(md_paths: list[str] | tuple[list[str], list[str]], worker_limit: int | N
 
     *md_paths* may be a flat list of file paths, or the 2-tuple returned by
     ``discover_files()`` — ``(md_files, mmd_files)``.  When a tuple is
-    supplied the two lists are concatenated before validation.
+    supplied the two lists are concatenated before validation.  Repeated path
+    strings are validated once, at their first input position.
 
     Every input that can be used is validated even when another input is
     missing, non-regular, or outside the repository root: such inputs are
@@ -383,12 +384,13 @@ def run(md_paths: list[str] | tuple[list[str], list[str]], worker_limit: int | N
         ordered_inputs = list(md_paths[0]) + list(md_paths[1])
     else:
         ordered_inputs = list(md_paths)
+    ordered_inputs = list(dict.fromkeys(ordered_inputs))
 
     # Phase 1: discover / normalise into a flat, ordered work list.  Inputs
     # that cannot be used are recorded in *errors* and skipped, so valid files
     # are still validated and reported; the summary below turns the errors
     # into a non-zero exit code.
-    work_items, errors, empty_files = _discover_work_items(md_paths, repo_root)
+    work_items, errors, empty_files = _discover_work_items(ordered_inputs, repo_root)
 
     # Phase 2: validate every work item concurrently.
     results = _validate_work_items(work_items, worker_limit)
