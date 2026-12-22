@@ -16,7 +16,9 @@ rest of the suite still imports.
 from __future__ import annotations
 
 import ast
+import importlib
 import inspect
+from typing import ClassVar
 from unittest.mock import patch
 
 import mermaid_discovery
@@ -41,8 +43,15 @@ class TestModuleBoundaries:
         return names
 
     def test_discovery_module_imports_only_discovery_dependencies(self):
-        """mermaid_discovery must not pull in the mmdc machinery."""
-        assert self._module_imports(mermaid_discovery) == {"re", "pathlib"}
+        """mermaid_discovery must not pull in the mmdc machinery.
+
+        ``path_utils`` is the shared existence predicate, not mmdc machinery.
+        """
+        assert self._module_imports(mermaid_discovery) == {
+            "re",
+            "pathlib",
+            "path_utils",
+        }
 
     def test_validation_module_imports_only_validation_dependencies(self):
         """mermaid_validation owns the subprocess/env machinery."""
@@ -53,6 +62,7 @@ class TestModuleBoundaries:
             "tempfile",
             "time",
             "pathlib",
+            "path_utils",
         }
 
     def test_wrapper_imports_only_orchestration_dependencies(self):
@@ -66,6 +76,7 @@ class TestModuleBoundaries:
             "pathlib",
             "mermaid_discovery",
             "mermaid_validation",
+            "path_utils",
         }
 
     def test_discovery_owns_snippet_expansion(self):
@@ -78,6 +89,97 @@ class TestModuleBoundaries:
     def test_wrapper_owns_orchestration(self):
         for name in ("run", "main", "parse_args"):
             assert getattr(validate_mermaid, name).__module__ == "validate_mermaid"
+
+
+class TestExistenceCheckInvariant:
+    """AC-1: one pathlib predicate is used at every existence decision site.
+
+    These are AST assertions rather than source greps: they fail if a guard
+    reverts to a bare ``Path.is_file()``/``Path.exists()`` or if ``os.path``
+    creeps back into the three modules.  The guarded list covers the discovery,
+    validation and orchestration modules so a raw predicate cannot hide in a
+    file that is only walked by the discovery loop.
+    """
+
+    GUARDED_FUNCTIONS: ClassVar[tuple[tuple[str, str], ...]] = (
+        ("mermaid_validation", "_run_mmdc"),
+        ("mermaid_validation", "_validate_mmd_file"),
+        ("validate_mermaid", "_discover_work_items"),
+        ("path_utils", "resolve_regular_file_inside_repo"),
+        ("mermaid_discovery", "discover_files"),
+        ("mermaid_discovery", "extract_mermaid_blocks"),
+    )
+    # Every existence decision site routes through one of these shared
+    # path_utils helpers: the predicate for pure checks, the guard that also
+    # produces the error message for input rejection.
+    GUARD_HELPERS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "is_regular_file",
+            "regular_file_error",
+            "check_regular_file",
+            "read_regular_file",
+            "resolve_regular_file_inside_repo",
+        }
+    )
+    RAW_PREDICATES: ClassVar[frozenset[str]] = frozenset({"exists", "is_file", "is_dir"})
+    OS_PATH_CALLS: ClassVar[frozenset[str]] = frozenset(
+        {"os.path.exists", "os.path.isfile", "os.path.isdir"}
+    )
+
+    @staticmethod
+    def _dotted_name(node):
+        """Return the dotted name of a simple expression, or "" if it is not one."""
+        parts = []
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if isinstance(node, ast.Name):
+            parts.append(node.id)
+            return ".".join(reversed(parts))
+        return ""
+
+    @classmethod
+    def _function(cls, module_name, function_name):
+        tree = ast.parse(inspect.getsource(importlib.import_module(module_name)))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == (
+                function_name
+            ):
+                return node
+        raise AssertionError(f"{module_name} does not define {function_name}")
+
+    def test_no_os_path_calls_in_the_three_modules(self):
+        for module_name in ("mermaid_validation", "mermaid_discovery", "validate_mermaid"):
+            tree = ast.parse(inspect.getsource(importlib.import_module(module_name)))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    dotted = self._dotted_name(node.func)
+                    assert dotted not in self.OS_PATH_CALLS, (
+                        f"{module_name}:{node.lineno} must not call {dotted}"
+                    )
+
+    def test_guarded_functions_call_the_shared_helper(self):
+        for module_name, function_name in self.GUARDED_FUNCTIONS:
+            func = self._function(module_name, function_name)
+            called = {
+                self._dotted_name(node.func)
+                for node in ast.walk(func)
+                if isinstance(node, ast.Call)
+            }
+            assert bool(called & self.GUARD_HELPERS), (
+                f"{module_name}.{function_name} must call a path_utils guard helper"
+            )
+
+    def test_guarded_functions_do_not_use_raw_path_predicates(self):
+        for module_name, function_name in self.GUARDED_FUNCTIONS:
+            func = self._function(module_name, function_name)
+            for node in ast.walk(func):
+                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                    continue
+                assert node.func.attr not in self.RAW_PREDICATES, (
+                    f"{module_name}.{function_name}:{node.lineno} must not call "
+                    f"{self._dotted_name(node.func)}()"
+                )
 
 
 class TestReExportSurface:
@@ -153,16 +255,20 @@ class TestRunTupleNormalisation:
 
         with (
             patch("validate_mermaid._repo_root", return_value=tmp_path),
-            patch("validate_mermaid.Path.is_file", return_value=True),
             patch(
-                "validate_mermaid.extract_mermaid_blocks",
+                "validate_mermaid.extract_mermaid_blocks_from_content",
                 return_value=["graph TD\n  A --> B\n"],
-            ),
+            ) as mock_extract,
             patch("validate_mermaid.validate_block", return_value=(True, "")) as mock_validate,
         ):
             result = validate_mermaid.run(([str(md)], [str(mmd)]))
 
         assert result == 0
+        # The Markdown document is extracted from the content that discovery
+        # already read, not through the file-opening helper.  Asserting the
+        # call target and its argument pins the real call path: patching the
+        # wrong helper would leave this assertion vacuous.
+        mock_extract.assert_called_once_with(md.read_text(encoding="utf-8"))
         # The standalone .mmd is validated through validate_block, one call per
         # diagram block (1 in md + 1 in .mmd).  _validate_mmd_file is no longer
         # the routing for .mmd files.
@@ -222,7 +328,12 @@ class TestOwningModuleLookupRule:
         assert "MIN_VALID_SVG_SIZE_BYTES" in source
 
     def test_extract_mermaid_blocks_resolves_helpers_in_discovery_module(self):
-        source = inspect.getsource(mermaid_discovery.extract_mermaid_blocks)
+        source = inspect.getsource(mermaid_discovery.extract_mermaid_blocks_from_content)
         assert "expand_snippets" in source
         assert "_extract_from_text" in source
-        assert "_expand_snippet" in source
+        # The pre-pass expands every directive, so a per-block second pass would
+        # be dead code and would duplicate the regular-file guard.  This
+        # assertion fails if that dead loop is reintroduced.
+        public_source = inspect.getsource(mermaid_discovery.extract_mermaid_blocks)
+        assert "for block in raw_blocks" not in public_source
+        assert "_expand_snippet(block" not in public_source
