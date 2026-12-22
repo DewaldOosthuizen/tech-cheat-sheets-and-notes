@@ -182,7 +182,7 @@ def _open_beneath(root_fd: int, relative_path: str) -> int:
     how = OpenHow(
         os.O_RDONLY | getattr(os, "O_NONBLOCK", 0),
         0,
-        0x08 | 0x02,  # RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS
+        0x08 | 0x02 | 0x04,  # RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS
     )
     libc = ctypes.CDLL(None, use_errno=True)
     result = libc.syscall(

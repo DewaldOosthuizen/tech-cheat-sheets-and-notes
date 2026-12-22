@@ -416,7 +416,10 @@ class TestPathUtils:
 
         assert content is None
         assert status.reason is RegularFileReason.UNSTATABLE
-        assert "Invalid cross-device link" in status.detail or "cross-device" in status.detail
+        assert any(
+            message in status.detail
+            for message in ("Invalid cross-device link", "cross-device", "symbolic links")
+        )
 
     def test_rooted_read_works_without_linux_openat2(self, tmp_path, monkeypatch):
         """The descriptor-walk fallback supports platforms such as macOS."""
@@ -431,6 +434,41 @@ class TestPathUtils:
 
         assert content == "graph TD\n  A --> B\n"
         assert status.reason is RegularFileReason.OK
+
+    def test_rooted_read_rejects_an_in_root_symlink(self, tmp_path):
+        """The normal rooted-read path rejects symlinks even when they stay in-root."""
+        root = tmp_path / "repo"
+        root.mkdir()
+        target = root / "target.mmd"
+        target.write_text("inside", encoding="utf-8")
+        link = root / "flow.mmd"
+        try:
+            link.symlink_to(target)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+
+        content, status = read_regular_file(link, allowed_root=root)
+
+        assert content is None
+        assert status.reason is not RegularFileReason.OK
+
+    def test_rooted_fallback_rejects_an_in_root_symlink(self, tmp_path, monkeypatch):
+        """The descriptor-walk fallback follows the same no-symlink policy."""
+        root = tmp_path / "repo"
+        root.mkdir()
+        target = root / "target.mmd"
+        target.write_text("inside", encoding="utf-8")
+        link = root / "flow.mmd"
+        try:
+            link.symlink_to(target)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+        monkeypatch.setattr("path_utils.platform.system", lambda: "Darwin")
+
+        content, status = read_regular_file(link, allowed_root=root)
+
+        assert content is None
+        assert status.reason is not RegularFileReason.OK
 
     def test_rooted_fallback_rejects_symlink_escape(self, tmp_path, monkeypatch):
         root = tmp_path / "repo"
@@ -704,15 +742,20 @@ class TestInputGuardsRejectDirectories:
                     [str(md)], tmp_path
                 )
                 assert work_items == []
-                assert errors == [
-                    f"path outside repository root: {resolved} (Invalid cross-device link)"
-                ]
+                assert len(errors) == 1
+                assert str(resolved) in errors[0]
+                assert any(
+                    message in errors[0]
+                    for message in ("path outside repository root", "symbolic links")
+                )
                 assert empty_files == []
             else:
                 assert mermaid_validation._validate_mmd_file(str(md), tmp_path) == 1
-                assert (
-                    f"path outside repository root: {resolved} (Invalid cross-device link)"
-                    in capsys.readouterr().err
+                error = capsys.readouterr().err
+                assert str(resolved) in error
+                assert any(
+                    message in error
+                    for message in ("path outside repository root", "symbolic links")
                 )
         finally:
             md.unlink(missing_ok=True)
