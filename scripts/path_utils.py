@@ -158,15 +158,18 @@ def resolve_regular_file_inside_repo(
 
 
 def _open_beneath(root_fd: int, relative_path: str) -> int:
-    """Open a relative path with kernel-enforced containment under *root_fd*."""
+    """Open a relative path beneath *root_fd* without following path symlinks.
+
+    Linux ``openat2`` provides the strongest containment check.  On platforms
+    without that syscall (including macOS and older Linux kernels), walk the
+    path using directory descriptors and ``O_NOFOLLOW`` instead.  The fallback
+    keeps every lookup relative to a descriptor already opened beneath the
+    root, and rejects symlinks rather than risking a path escape.
+    """
     syscall_numbers = {"x86_64": 437, "aarch64": 437, "armv7l": 437, "riscv64": 437}
     syscall_number = syscall_numbers.get(platform.machine())
     if os.name != "posix" or platform.system() != "Linux" or syscall_number is None:
-        raise OSError(
-            errno.ENOTSUP,
-            "secure root-contained reads require Linux openat2",
-            relative_path,
-        )
+        return _open_beneath_fallback(root_fd, relative_path)
 
     class OpenHow(ctypes.Structure):
         _fields_ = [
@@ -191,7 +194,54 @@ def _open_beneath(root_fd: int, relative_path: str) -> int:
     if result >= 0:
         return result
     error = ctypes.get_errno()
+    if error in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+        return _open_beneath_fallback(root_fd, relative_path)
     raise OSError(error, os.strerror(error), relative_path)
+
+
+def _open_beneath_fallback(root_fd: int, relative_path: str) -> int:
+    """Open *relative_path* by walking directory descriptors from *root_fd*.
+
+    ``O_NOFOLLOW`` on every component prevents an intermediate or final
+    symlink from redirecting the walk outside the root.  The caller passes a
+    normalized relative path, but validate it here as well because this helper
+    is also useful independently in tests and future callers.
+    """
+    parts = relative_path.split("/")
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise OSError(errno.EXDEV, "path is not beneath allowed root", relative_path)
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+        raise OSError(errno.ENOTSUP, "secure rooted reads are unavailable", relative_path)
+
+    current_fd = os.dup(root_fd)
+    try:
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        for component in parts[:-1]:
+            try:
+                next_fd = os.open(component, directory_flags, dir_fd=current_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise OSError(
+                        errno.EXDEV, "path escapes allowed root through a symlink", relative_path
+                    ) from exc
+                raise
+            os.close(current_fd)
+            current_fd = next_fd
+
+        try:
+            return os.open(
+                parts[-1],
+                os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | os.O_NOFOLLOW,
+                dir_fd=current_fd,
+            )
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise OSError(
+                    errno.EXDEV, "path escapes allowed root through a symlink", relative_path
+                ) from exc
+            raise
+    finally:
+        os.close(current_fd)
 
 
 def read_regular_file(
@@ -210,9 +260,11 @@ def read_regular_file(
     keeps ``os.open`` from blocking on a FIFO before the descriptor is known to
     be non-regular; the descriptor is only read when fstat reports a regular
     file, so the flag has no effect on that read. When *allowed_root* is
-    supplied, path resolution and containment are enforced together by Linux
-    ``openat2`` relative to an open root directory. This avoids treating a
-    descriptor's mutable pathname as proof of containment after a rename.
+    supplied, path resolution and containment are enforced together relative
+    to an open root directory. Linux uses ``openat2`` when available; other
+    platforms and older kernels use a descriptor-relative walk that rejects
+    symlinks. This avoids treating a descriptor's mutable pathname as proof of
+    containment after a rename.
     *root_name* is used in containment error messages.
 
     Returns ``(text, status)`` where ``status.reason`` is ``OK`` exactly when

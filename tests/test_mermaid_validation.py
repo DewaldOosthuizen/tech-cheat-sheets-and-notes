@@ -6,6 +6,8 @@ before anything is read), ``path_utils.is_regular_file`` semantics, and the
 mmdc output cleanup and degenerate-SVG messages in ``mermaid_validation.py``.
 """
 
+import ctypes
+import errno
 import os
 import re
 import shutil
@@ -387,6 +389,60 @@ class TestPathUtils:
         assert content is None
         assert status.reason is RegularFileReason.UNSTATABLE
         assert "Invalid cross-device link" in status.detail or "cross-device" in status.detail
+
+    def test_rooted_read_works_without_linux_openat2(self, tmp_path, monkeypatch):
+        """The descriptor-walk fallback supports platforms such as macOS."""
+        root = tmp_path / "repo"
+        nested = root / "docs" / "diagrams"
+        nested.mkdir(parents=True)
+        page = nested / "flow.mmd"
+        page.write_text("graph TD\n  A --> B\n", encoding="utf-8")
+        monkeypatch.setattr("path_utils.platform.system", lambda: "Darwin")
+
+        content, status = read_regular_file(page, allowed_root=root)
+
+        assert content == "graph TD\n  A --> B\n"
+        assert status.reason is RegularFileReason.OK
+
+    def test_rooted_fallback_rejects_symlink_escape(self, tmp_path, monkeypatch):
+        root = tmp_path / "repo"
+        root.mkdir()
+        outside = tmp_path / "outside.mmd"
+        outside.write_text("outside", encoding="utf-8")
+        link = root / "flow.mmd"
+        try:
+            link.symlink_to(outside)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+        monkeypatch.setattr("path_utils.platform.system", lambda: "Darwin")
+
+        content, status = read_regular_file(link, allowed_root=root)
+
+        assert content is None
+        assert status.reason is RegularFileReason.UNSTATABLE
+        assert "path outside repository root" in status.detail
+
+    def test_rooted_read_falls_back_when_openat2_is_unavailable(self, tmp_path, monkeypatch):
+        """Older Linux kernels can still use the descriptor-walk fallback."""
+        root = tmp_path / "repo"
+        root.mkdir()
+        page = root / "flow.mmd"
+        page.write_text("graph TD\n  A --> B\n", encoding="utf-8")
+
+        class MissingOpenat2:
+            @staticmethod
+            def syscall(*_args):
+                ctypes.set_errno(errno.ENOSYS)
+                return -1
+
+        monkeypatch.setattr("path_utils.platform.system", lambda: "Linux")
+        monkeypatch.setattr("path_utils.platform.machine", lambda: "x86_64")
+        monkeypatch.setattr("path_utils.ctypes.CDLL", lambda *_args, **_kwargs: MissingOpenat2())
+
+        content, status = read_regular_file(page, allowed_root=root)
+
+        assert content == "graph TD\n  A --> B\n"
+        assert status.reason is RegularFileReason.OK
 
     def test_read_regular_file_rejects_a_fifo_without_blocking(self, tmp_path):
         fifo = tmp_path / "pipe.mmd"
