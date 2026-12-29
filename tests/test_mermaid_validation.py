@@ -917,7 +917,8 @@ class TestInputGuardsRejectNonRegularMmdFiles:
         assert empty_files == []
 
 
-_ONE_BLOCK = ["graph TD\n  A --> B\n"]
+# Read-only patch return value; never mutated (would leak across tests).
+_ONE_BLOCK = ("graph TD\n  A --> B\n",)
 
 
 class TestExtractMermaidBlocksFromFile:
