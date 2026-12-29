@@ -6,6 +6,7 @@ before anything is read), ``path_utils.is_regular_file`` semantics, and the
 mmdc output cleanup and degenerate-SVG messages in ``mermaid_validation.py``.
 """
 
+import ast
 import ctypes
 import errno
 import os
@@ -2946,3 +2947,113 @@ class TestRunContinuesAfterUnusableInput:
 
         captured = capsys.readouterr()
         assert captured.out.count("Found 1 mermaid diagram(s) in") == 1
+
+
+class TestClassLifecycleScope:
+    """Pins the documented class-scoped lifecycle convention (AC-1, AC-2)."""
+
+    @pytest.fixture(scope="class")
+    def class_setup_ran(self):
+        """Class-scoped setup hook for this class.
+
+        Declared so the lifecycle intent is explicit; the checks below prove
+        that class scope runs setup once for the class rather than once per
+        test, so no shared state is created accidentally.
+        """
+        return None
+
+    def test_class_scoped_setup_runs_once_per_class(self, tmp_path):
+        """A class-scoped fixture is shared by every test in its class.
+
+        The probe has three tests in one class and one class-scoped fixture
+        that appends to a counter. Function scope would make the second and
+        third tests observe 2 and 3, so they would fail.
+        """
+        # Imported locally: this module keeps a single top-level import block
+        # that the shared-infrastructure test pins.
+        import sys
+
+        probe_dir = tmp_path / "probe"
+        probe_dir.mkdir()
+        probe_file = probe_dir / "test_probe_class_scope.py"
+        probe_file.write_text(
+            """\
+import pytest
+
+
+COUNTER = []
+
+
+class TestProbeClass:
+    @pytest.fixture(scope="class")
+    def counter(self):
+        COUNTER.append(1)
+        return COUNTER
+
+    def test_first_sees_one(self, counter):
+        assert len(counter) == 1
+
+    def test_second_sees_one(self, counter):
+        assert len(counter) == 1
+
+    def test_third_sees_one(self, counter):
+        assert len(counter) == 1
+""",
+            encoding="utf-8",
+        )
+
+        result = subprocess.run(
+            [sys.executable, "-m", "pytest", str(probe_file), "-q", "-p", "no:cacheprovider"],
+            cwd=probe_dir,
+            capture_output=True,
+            text=True,
+        )
+
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    def test_no_mutable_module_or_class_level_state(self):
+        """AC-1: module- and class-level names are immutable constants.
+
+        Mutable containers bound at module or class scope would be shared
+        across tests. In-function mutation is out of scope: every test gets
+        fresh locals, so it cannot leak between tests.
+        """
+        source = Path(__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        containers = (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)
+
+        def mutable_scope_assignments(module_tree: ast.AST) -> list[str]:
+            offenders: list[str] = []
+
+            def check_scope(body: list[ast.stmt]) -> None:
+                for statement in body:
+                    if isinstance(statement, ast.Assign):
+                        value, targets = statement.value, statement.targets
+                    elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+                        value, targets = statement.value, [statement.target]
+                    else:
+                        continue
+                    if not isinstance(value, containers):
+                        continue
+                    offenders.extend(
+                        target.id for target in targets if isinstance(target, ast.Name)
+                    )
+
+            check_scope(module_tree.body)
+            for node in ast.walk(module_tree):
+                if isinstance(node, ast.ClassDef):
+                    check_scope(node.body)
+            return offenders
+
+        assert mutable_scope_assignments(tree) == [], (
+            "mutable container bound at module or class scope; "
+            "module-level names are read-only constants"
+        )
+
+        # Negative self-check: the guard must fire on a deliberately mutated
+        # copy, otherwise the assertion above could pass without checking.
+        module_level = source + "\n_SENTINEL_MUTABLE = []\n"
+        assert mutable_scope_assignments(ast.parse(module_level)) == ["_SENTINEL_MUTABLE"]
+
+        class_level = source + "\nclass _SentinelMutable:\n    TABLE = {}\n"
+        assert mutable_scope_assignments(ast.parse(class_level)) == ["TABLE"]
