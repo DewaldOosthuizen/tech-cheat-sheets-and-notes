@@ -173,4 +173,31 @@ Directive by purpose:
 5. Keep changes scoped to one improvement area per PR.
 6. Describe which section changed and why it improves the cheat sheet.
 
+## CI Dependency Maintenance
+
+GitHub Actions in `.github/workflows/pr-gate.yml` and
+`.github/workflows/release.yml` must be pinned to a full 40-character
+hexadecimal commit SHA with a readable `# vX.Y.Z` version comment, for example
+`actions/checkout@<40-character-sha>  # v7.0.1`. Mutable tags such as
+`@vX` or `@latest` are prohibited. Review the action inventory — every
+third-party action, its version comment, its commit SHA, and each
+`uses:` line — in the pull request description before merging action
+updates.
+
+Dependabot runs weekly (Mondays at 06:00 UTC) with intentionally
+independent groups: `github-actions`, `npm-dependencies`, `uv-dependencies`,
+and the existing pip `dev-dependencies` group. Never merge different
+ecosystems into one group.
+
+npm updates must respect the current Node engine and peer requirements.
+For example, `puppeteer@26.3.0` requires Node >=22.12 and conflicts with
+`@mermaid-js/mermaid-cli@12.2.0`'s Puppeteer `^25.0.0` peer range, so do
+not force that major update while the existing constraints remain.
+`markdownlint-cli2` stays on 0.24.2 to match the PR Gate action bundle,
+and `@mermaid-js/mermaid-cli` is at its current 12.2.0 release. If no
+compatible update exists, retain the current manifest and lockfile
+entries and record the reason rather than forcing a major bump. Keep
+such incompatibilities explicit until the Node or peer-dependency
+constraints are intentionally changed.
+
 Full workflow: CONTRIBUTING.md

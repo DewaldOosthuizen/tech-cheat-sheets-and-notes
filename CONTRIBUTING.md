@@ -560,23 +560,28 @@ for maximum compatibility.
 
 ## 13. Dependabot update strategy
 
-Dependabot monitors three ecosystems on a weekly schedule:
+Dependabot monitors four ecosystems on a weekly schedule (Mondays at
+06:00 UTC) with intentionally independent update groups:
 
-| Ecosystem       | Scope                                      | Grouping                  |
-|-----------------|--------------------------------------------|---------------------------|
-| `github-actions`| CI action versions in `.github/workflows/` | Individual PRs (no group) |
-| `npm`           | Node dev deps (`markdownlint-cli2`, `mmdc`) | Single grouped PR         |
-| `pip`           | Python dev deps (`ruff`, `pytest`, etc.)   | Single grouped PR         |
+| Ecosystem        | Scope                                      | Grouping |
+|-----------------|--------------------------------------------|----------|
+| `github-actions` | CI action versions in `.github/workflows/` | Grouped  |
+| `npm`            | Node dev deps (`markdownlint-cli2`, `mmdc`) | Grouped  |
+| `uv`             | Python/uv lock (`uv.lock`)                 | Grouped  |
+| `pip`            | Python dev deps (`ruff`, `pytest`, etc.)   | Grouped  |
 
-Both `npm` and `pip` bumps are batched into a single PR via a `groups: dev-dependencies`
-block with pattern `"*"` in `.github/dependabot.yml`. This prevents reviewer fatigue from
-a flood of individual version-bump PRs.
+The groups are named `github-actions`, `npm-dependencies`,
+`uv-dependencies`, and the existing `dev-dependencies` for pip. Each
+uses pattern `"*"`, and different ecosystems never share a group. This
+prevents reviewer fatigue from a flood of individual version-bump PRs.
 
-The `pip` entry additionally specifies `target-branch: main` to avoid branch-mismatch
-issues when the default branch resolution differs from the intended merge target.
+The `pip` entry additionally specifies `target-branch: main` to avoid
+branch-mismatch issues when the default branch resolution differs from
+the intended merge target.
 
-Do not remove the `groups` or `target-branch` fields from `.github/dependabot.yml` during
-maintenance — their absence would revert to ungrouped, potentially noisy Dependabot PRs.
+Do not remove the `groups` or `target-branch` fields from
+`.github/dependabot.yml` during maintenance — their absence would
+revert to ungrouped, potentially noisy Dependabot PRs.
 
 ## 14. Production releases
 
@@ -659,4 +664,12 @@ and failure.
 
 ## GitHub Actions Pinning Policy
 
-All GitHub Actions referenced in `.github/workflows/release.yml` must be pinned to a full-length (40-character hexadecimal) commit SHA with a readable version comment (for example `actions/checkout@<sha>  # v4.2.2`). Movable tags such as `@vX` or `@latest` are prohibited.
+All GitHub Actions referenced in `.github/workflows/pr-gate.yml` and
+`.github/workflows/release.yml` must be pinned to a full-length
+(40-character hexadecimal) commit SHA with a readable version comment,
+for example `actions/checkout@<40-character-sha>  # v7.0.1`. Movable tags
+such as `@vX` or `@latest` are prohibited.
+
+Review the action inventory — every third-party action, its version
+comment, its commit SHA, and each `uses:` line — in the pull request
+description rather than duplicating a volatile version list in this guide.

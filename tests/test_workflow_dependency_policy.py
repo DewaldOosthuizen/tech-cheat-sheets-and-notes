@@ -96,9 +96,7 @@ class TestWorkflowActionPinning:
 
     @pytest.mark.parametrize("workflow", WORKFLOWS, ids=lambda path: path.name)
     def test_action_inventory_matches_reviewed_releases(self, workflow: Path):
-        observed = {
-            action: (sha, comment) for _, action, sha, comment in _action_refs(workflow)
-        }
+        observed = {action: (sha, comment) for _, action, sha, comment in _action_refs(workflow)}
         expected = EXPECTED_ACTIONS[workflow.name]
         assert set(observed) == set(expected), (
             f"{workflow.name} actions changed: expected {sorted(expected)}, "
@@ -176,9 +174,7 @@ class TestDependabotGrouping:
             ("pip", "dev-dependencies"),
         ],
     )
-    def test_each_npm_style_group_covers_all_patterns(
-        self, ecosystem: str, group_name: str
-    ):
+    def test_each_npm_style_group_covers_all_patterns(self, ecosystem: str, group_name: str):
         group = _dependabot_updates()[ecosystem]["groups"][group_name]
         assert group["patterns"] == ["*"]
 
@@ -203,13 +199,9 @@ class TestDependencyGuidance:
 
     def test_contributing_policy_covers_both_workflows_without_stale_example(self):
         text = CONTRIBUTING.read_text(encoding="utf-8")
-        section = text.split("## GitHub Actions Pinning Policy", 1)[1]
-        assert ".github/workflows/pr-gate.yml" in section, (
-            "CONTRIBUTING.md must cover pr-gate.yml"
-        )
-        assert ".github/workflows/release.yml" in section, (
-            "CONTRIBUTING.md must cover release.yml"
-        )
+        section = " ".join(text.split("## GitHub Actions Pinning Policy", 1)[1].split())
+        assert ".github/workflows/pr-gate.yml" in section, "CONTRIBUTING.md must cover pr-gate.yml"
+        assert ".github/workflows/release.yml" in section, "CONTRIBUTING.md must cover release.yml"
         assert "40-character hexadecimal" in section
         assert "version comment" in section
         assert "v4.2.2" not in section, "the stale v4.2.2 example must be removed"
@@ -219,13 +211,13 @@ class TestDependencyGuidance:
         )
 
     def test_copilot_instructions_document_policy_and_constraints(self):
-        text = COPILOT_INSTRUCTIONS.read_text(encoding="utf-8")
+        text = " ".join(COPILOT_INSTRUCTIONS.read_text(encoding="utf-8").split())
+        lowered = text.lower()
         assert ".github/workflows/pr-gate.yml" in text
         assert ".github/workflows/release.yml" in text
         assert "40-character" in text
         assert "# vX.Y.Z" in text
-        assert "mutable" in text.lower() and "prohibited" in text.lower()
-        lowered = text.lower()
+        assert "mutable" in lowered and "prohibited" in lowered
         assert "weekly" in lowered
         for group in ("github-actions", "npm-dependencies", "uv-dependencies", "dev-dependencies"):
             assert group in lowered, f"copilot instructions must document the {group} group"
