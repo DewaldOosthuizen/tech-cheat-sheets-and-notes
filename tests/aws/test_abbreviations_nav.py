@@ -68,6 +68,23 @@ def aws_exams_text():
 # ── AWS abbreviations file tests ─────────────────────────────────────────────
 
 
+class TestAbbreviationTextNormalisation:
+    """Abbreviation text must be unescaped without rewriting hyphens."""
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("EC2-Classic", "EC2-Classic"),
+            ("CloudFront-S3", "CloudFront-S3"),
+            ("EC2&amp;S3", "EC2&S3"),
+            ("&lt;b&gt;EC2&lt;/b&gt;", "<b>EC2</b>"),
+            ("EC2-Classic &amp; S3", "EC2-Classic & S3"),
+        ],
+    )
+    def test_hyphens_and_entities_round_trip(self, raw: str, expected: str) -> None:
+        assert normalise_abbrev_text(raw) == expected
+
+
 class TestAwsAbbreviationsFileExists:
     """docs/aws/files/abbreviations/abbreviations.md must exist."""
 
