@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import sys
 from pathlib import Path
 
@@ -45,3 +46,22 @@ def assert_text_not_contains(text: str, unexpected: str) -> None:
         AssertionError: If the unexpected substring is present.
     """
     assert unexpected not in text, f"Expected text not to contain {unexpected!r}"
+
+
+def normalise_abbrev_text(text: str) -> str:
+    """Normalise abbreviation text by unescaping HTML entities.
+
+    Entities are unescaped before any comparison. Hyphens are deliberately
+    never replaced with spaces, so hyphenated terms such as ``EC2-Classic``
+    survive normalisation intact.
+
+    Args:
+        text: The raw abbreviation text, possibly containing HTML entities.
+
+    Returns:
+        The text with all HTML entities converted to their characters.
+
+    Raises:
+        None: html.unescape is total over ``str`` input.
+    """
+    return html.unescape(text)

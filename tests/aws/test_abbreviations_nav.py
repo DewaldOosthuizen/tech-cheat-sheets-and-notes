@@ -10,7 +10,7 @@ Verifies that:
 
 import pytest
 import yaml
-from conftest import REPO_ROOT
+from conftest import REPO_ROOT, normalise_abbrev_text
 
 AWS_ABBREV_MD = REPO_ROOT / "docs" / "aws" / "files" / "abbreviations" / "abbreviations.md"
 MKDOCS_YML = REPO_ROOT / "mkdocs.yml"
