@@ -608,6 +608,48 @@ its base year/month/day from `date -u` (`BASE_YEAR`, `BASE_MONTH`,
 `BASE_DAY`). The two must agree near a UTC/local date boundary, and CalVer
 dates must never be computed from the local clock.
 
+### Production site URL
+
+`SITE_URL` is the single overridable input for MkDocs' `site_url`.
+`mkdocs.yml` resolves `SITE_URL` and falls back to the production origin
+`https://tech-cheat-sheets-and-notes.vercel.app/` when the variable is unset.
+Build through `make docs-build` so the recipe handles the variable:
+
+```bash
+make docs-build                                        # default production origin
+make docs-build SITE_URL="https://preview.example.com/team/"   # preview/custom domain
+make docs-build SITE_URL=                              # empty value == unset
+```
+
+A non-empty value must start with `http://` or `https://`; an empty value is
+unset and builds the default production site. An invalid prefix (for example
+`ftp://example.com`) exits with status 2 before MkDocs starts and leaves no
+build output. The recipe deliberately uses a command-prefix assignment
+(`SITE_URL="$(SITE_URL)" ...`) rather than an exported variable, and unsets
+`SITE_URL` in the fallback branch so an empty value cannot reach MkDocs and
+produce an empty sitemap with no canonical link. A direct `mkdocs build` with
+an empty `SITE_URL` in the environment is not guarded.
+
+The PR Gate `docs-build` job asserts the default build, a preview override, the
+empty fallback, and the invalid-prefix exit-2 guard against the generated
+sitemap and the canonical link in the built `index.html`. The release build job and the
+deploy job's own `vercel build --prod` both receive `vars.SITE_URL`. The deploy
+job is the build that ships; the build job's `site` artifact is audit-only and
+no job downloads it. If `vars.SITE_URL` is not set, set `SITE_URL` in the
+Vercel project's production environment as the fallback; `vercel.json`
+intentionally has no duplicate default. After a custom-domain release, load the
+deployed site and confirm the canonical link and the `/sitemap.xml` `<loc>`
+values use the custom origin.
+
+Verify locally:
+
+```bash
+make docs-build                                   # default build
+make docs-build SITE_URL="https://preview.example.com/team/"
+make docs-build SITE_URL=                         # falls back to production
+make docs-build SITE_URL=ftp://example.com; echo $?   # expect 2, no build
+```
+
 ## 15. Lychee version and digest updates
 
 `make link-check` bootstraps Lychee by downloading

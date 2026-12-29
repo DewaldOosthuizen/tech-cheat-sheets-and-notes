@@ -93,6 +93,38 @@ GitHub also renders Mermaid natively in Markdown files. VS Code users can
 install `Markdown Preview Mermaid Support` to render diagrams in the editor
 preview.
 
+## Site URL Configuration
+
+MkDocs derives canonical links and sitemap `<loc>` entries from `site_url`.
+`mkdocs.yml` defaults to the production origin:
+
+```
+https://tech-cheat-sheets-and-notes.vercel.app/
+```
+
+Override it for previews or custom domains with `SITE_URL`:
+
+```bash
+make docs-build SITE_URL="https://preview.example.com/team/"
+```
+
+The value must be non-empty and start with `http://` or `https://`. An empty
+value (`make docs-build SITE_URL=`) is treated as unset and builds the default
+production site. An invalid prefix (for example `ftp://example.com`) exits with
+status 2 before MkDocs starts. Always build through `make docs-build`; a direct
+`mkdocs build` with an empty `SITE_URL` in the environment is not guarded.
+
+CI builds the default and a preview override in the PR Gate `docs-build` job and
+asserts the generated `sitemap.xml` and the canonical link in the built
+`index.html`. The same job runs the real Makefile target with `SITE_URL=` and an
+invalid prefix to verify the fallback and the exit-2 guard.
+
+Release builds pass `vars.SITE_URL` to both the validation build and the deploy
+job's `vercel build --prod`; the deploy job is the build that ships. If
+`vars.SITE_URL` is not set, set `SITE_URL` in the Vercel project's production
+environment variables as the fallback. `vercel.json` intentionally has no
+duplicate default so there is one source of truth.
+
 ## Running CI Locally
 
 ```bash

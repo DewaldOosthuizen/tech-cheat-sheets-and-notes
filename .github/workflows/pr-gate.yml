@@ -252,6 +252,53 @@ jobs:
       - name: Build MkDocs site (strict)
         run: mkdocs build --strict
 
+      - name: Assert default production site URL
+        run: |
+          test -f site/sitemap.xml
+          grep -Fq "<loc>https://tech-cheat-sheets-and-notes.vercel.app/</loc>" site/sitemap.xml
+          grep -Fq '<link rel="canonical" href="https://tech-cheat-sheets-and-notes.vercel.app/">' site/index.html
+
+      - name: Assert preview site URL override
+        env:
+          SITE_URL: https://preview.example.com/team/
+        run: |
+          mkdocs build --strict --site-dir /tmp/mkdocs-preview-site
+          grep -Fq "<loc>https://preview.example.com/team/</loc>" /tmp/mkdocs-preview-site/sitemap.xml
+          grep -Fq '<link rel="canonical" href="https://preview.example.com/team/">' /tmp/mkdocs-preview-site/index.html
+          if grep -Fq "tech-cheat-sheets-and-notes.vercel.app" /tmp/mkdocs-preview-site/sitemap.xml /tmp/mkdocs-preview-site/index.html; then
+            echo "::error::Production URL leaked into preview build"
+            exit 1
+          fi
+
+      - name: Reject invalid SITE_URL before build
+        run: |
+          rm -rf site
+          set +e
+          make docs-build SITE_URL=ftp://example.com > /tmp/invalid-site-url.log 2>&1
+          status=$?
+          set -e
+          if [ "$status" -ne 2 ]; then
+            echo "::error::Expected SITE_URL=ftp://example.com to exit 2, got $status"
+            cat /tmp/invalid-site-url.log
+            exit 1
+          fi
+          if grep -q 'Building documentation' /tmp/invalid-site-url.log; then
+            echo "::error::MkDocs started despite an invalid SITE_URL"
+            exit 1
+          fi
+          grep -q 'SITE_URL must start with http:// or https://' /tmp/invalid-site-url.log
+          if [ -f site/sitemap.xml ]; then
+            echo "::error::Invalid SITE_URL produced a build artifact"
+            exit 1
+          fi
+
+      - name: Assert empty SITE_URL falls back to production
+        run: |
+          make docs-build SITE_URL=
+          test -f site/sitemap.xml
+          grep -Fq "<loc>https://tech-cheat-sheets-and-notes.vercel.app/</loc>" site/sitemap.xml
+          grep -Fq '<link rel="canonical" href="https://tech-cheat-sheets-and-notes.vercel.app/">' site/index.html
+
   # 9. Summary job — ensures all required checks pass before merge
   # if: always() guarantees this runs even if a previous job failed, so
   # the PR shows a clear "PR Gate Summary" failure instead of a gray skip.

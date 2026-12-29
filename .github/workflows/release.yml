@@ -286,9 +286,23 @@ jobs:
         run: pip install -r requirements-docs.txt
 
       - name: Build MkDocs site (strict)
-        run: mkdocs build --strict
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SITE_URL:-}" ]; then
+            case "$SITE_URL" in
+              https://*|http://*) ;;
+              *) echo "::error::SITE_URL must start with http:// or https://"; exit 2 ;;
+            esac
+          else
+            unset SITE_URL
+          fi
+          mkdocs build --strict
 
-      - name: Upload site artifact
+      - name: Upload site artifact (audit only — not the deployment payload)
+        # The deploy job rebuilds with the same SITE_URL; no job downloads this
+        # artifact and it is not the deployment payload.
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: site
@@ -591,9 +605,47 @@ jobs:
         run: vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
 
       - name: Build Project Artifacts
-        # Uses `vercel.json` buildCommand:
-        #   python -m pip install -r requirements-docs.txt && mkdocs build --strict
-        run: vercel build --prod --token=${{ secrets.VERCEL_TOKEN }}
+        # This is the build that ships: `vercel build` runs the vercel.json
+        # buildCommand and produces the deployment payload. The build job's
+        # `site` artifact is audit-only and is not downloaded here.
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SITE_URL:-}" ]; then
+            case "$SITE_URL" in
+              https://*|http://*) ;;
+              *) echo "::error::SITE_URL must start with http:// or https://"; exit 2 ;;
+            esac
+          else
+            unset SITE_URL
+          fi
+          vercel build --prod --token="${{ secrets.VERCEL_TOKEN }}"
+
+      - name: Assert Vercel build uses configured site URL
+        # Runs before `vercel deploy` so a wrong origin fails the release
+        # instead of shipping production canonicals to a custom domain.
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          set -euo pipefail
+          EXPECTED="${SITE_URL:-https://tech-cheat-sheets-and-notes.vercel.app/}"
+          if [ -f .vercel/output/static/sitemap.xml ]; then
+            SITEMAP=.vercel/output/static/sitemap.xml
+            INDEX=.vercel/output/static/index.html
+          elif [ -f site/sitemap.xml ]; then
+            # Fallback for a CLI layout that does not use the Build Output API:
+            # assert the site/ output from the same buildCommand instead.
+            SITEMAP=site/sitemap.xml
+            INDEX=site/index.html
+          else
+            echo "::error::Deploy build produced no sitemap/index to assert"
+            exit 1
+          fi
+          test -f "$SITEMAP"
+          test -f "$INDEX"
+          grep -Fq "<loc>${EXPECTED}</loc>" "$SITEMAP"
+          grep -Fq "<link rel=\"canonical\" href=\"${EXPECTED}\">" "$INDEX"
 
       - name: Deploy Project Artifacts to Vercel
         # --prebuilt tells Vercel to trust the local build output instead of
@@ -601,11 +653,14 @@ jobs:
         run: vercel deploy --prebuilt --prod --token=${{ secrets.VERCEL_TOKEN }}
 
       - name: Summary (deploy)
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
         run: |
           TAG="${{ needs.version-tag-release.outputs.tag }}"
+          FRONTEND_URL="${SITE_URL:-https://tech-cheat-sheets-and-notes.vercel.app/}"
           cat <<EOF >> "$GITHUB_STEP_SUMMARY"
           ## Deployed to Vercel Production
 
           - **Deployed:** \`${TAG}\`
-          - **Frontend URL:** https://tech-cheat-sheets-and-notes.vercel.app
+          - **Frontend URL:** ${FRONTEND_URL}
           EOF

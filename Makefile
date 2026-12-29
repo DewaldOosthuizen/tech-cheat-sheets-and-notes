@@ -221,9 +221,23 @@ start: venv ## Serve the documentation site locally with hot reload
 	@echo "--- docs-serve (http://127.0.0.1:8000) ---"
 	$(VENV_BIN)/mkdocs serve --dev-addr 127.0.0.1:8000
 
+# SITE_URL overrides the mkdocs.yml production origin for previews and custom
+# domains. A non-empty value must start with http:// or https://; an empty or
+# unset value is removed from the environment before MkDocs runs so it cannot
+# produce an empty sitemap. The valid branch uses a command-prefix assignment
+# (not `export SITE_URL`) so the value reaches only the mkdocs process.
 docs-build: venv ## Build the documentation site in strict mode
 	@echo "--- docs-build ---"
-	$(VENV_BIN)/mkdocs build --strict
+	@if [ -n "$(SITE_URL)" ]; then \
+	  case "$(SITE_URL)" in \
+	    https://*|http://*) ;; \
+	    *) echo "SITE_URL must start with http:// or https://" >&2; exit 2 ;; \
+	  esac; \
+	  SITE_URL="$(SITE_URL)" $(VENV_BIN)/mkdocs build --strict; \
+	else \
+	  unset SITE_URL; \
+	  $(VENV_BIN)/mkdocs build --strict; \
+	fi
 
 # ── Documentation dependency management ───────────────────────────────────────
 # requirements-docs.txt is the single locked, hashed dependency file for
