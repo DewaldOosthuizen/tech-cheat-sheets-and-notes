@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
+
+import yaml
 
 # The PyMdown Snippets base_path as configured in mkdocs.yml.
 # Snippet paths inside cheat-sheet files are relative to docs/, e.g.
@@ -14,6 +17,20 @@ SCRIPTS_DIR = str(REPO_ROOT / "scripts")
 
 if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
+
+
+def _env_tag_constructor(loader: yaml.SafeLoader, tag_suffix: str, node: yaml.Node) -> str:
+    """Resolve MkDocs' `!ENV [NAME, default]` tag for test fixtures.
+
+    `mkdocs.yml` uses `!ENV` so builds can override `site_url`. Fixtures load
+    the file with a plain `SafeLoader`, which does not know the tag; resolve it
+    the same way MkDocs does so the effective configuration is visible to tests.
+    """
+    key, default = loader.construct_sequence(node, deep=True)
+    return os.environ.get(str(key)) or default
+
+
+yaml.SafeLoader.add_multi_constructor("!ENV", _env_tag_constructor)
 
 # Re-export the canonical snippet expansion implementation from scripts/
 # so test files can use `from conftest import expand_snippets` without
