@@ -69,6 +69,31 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Verify action bundles pinned markdownlint-cli2
+        # The action is pinned by commit SHA, but its trailing comment can
+        # drift from the actual bundle. Fetch the action at the pinned SHA and
+        # check the bundled package version against package.json so the bundle
+        # - not the comment - is the source of truth.
+        run: |
+          set -euo pipefail
+          ACTION_SHA="$(grep -oE 'DavidAnson/markdownlint-cli2-action@[0-9a-f]{40}' .github/workflows/pr-gate.yml | head -1 | cut -d@ -f2)"
+          PINNED_VERSION="$(node -p "require('./package.json').devDependencies['markdownlint-cli2']")"
+          if [ -z "$ACTION_SHA" ]; then
+            echo "::error::Could not determine the pinned markdownlint-cli2-action SHA"
+            exit 1
+          fi
+          workdir="$(mktemp -d)"
+          trap 'rm -rf "$workdir"' EXIT
+          git init -q "$workdir/repo"
+          git -C "$workdir/repo" remote add origin https://github.com/DavidAnson/markdownlint-cli2-action.git
+          git -C "$workdir/repo" fetch -q --depth 1 origin "$ACTION_SHA"
+          git -C "$workdir/repo" checkout -q FETCH_HEAD
+          BUNDLED_VERSION="$(grep -oE 'const packageVersion = "[0-9]+\.[0-9]+\.[0-9]+"' "$workdir/repo/dist/index.mjs" | head -1 | sed -E 's/.*"([0-9.]+)".*/\1/')"
+          if [ "$BUNDLED_VERSION" != "$PINNED_VERSION" ]; then
+            echo "::error::markdownlint-cli2-action $ACTION_SHA bundles markdownlint-cli2 ${BUNDLED_VERSION:-unknown}, but package.json pins $PINNED_VERSION"
+            exit 1
+          fi
+          echo "Verified: action $ACTION_SHA bundles markdownlint-cli2 $BUNDLED_VERSION (matches package.json)"
       - name: Run markdownlint
         uses: DavidAnson/markdownlint-cli2-action@411df41c97c6d7f8936bbdd3dd4704d0bb61105c  # main (markdownlint-cli2 0.25.0; no release yet)
         with:
