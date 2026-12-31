@@ -1111,6 +1111,9 @@ class TestDependabotPythonOwnership:
         assert uv["target-branch"] == "main"
         assert "uv-dependencies" in uv["groups"]
 
+    def _sync_workflow(self) -> dict:
+        return yaml.safe_load(DOCS_DEPS_SYNC_WORKFLOW.read_text())
+
     def test_docs_deps_sync_workflow_regenerates_and_opens_pr(self):
         content = DOCS_DEPS_SYNC_WORKFLOW.read_text()
         assert "make update-docs-reqs" in content, (
@@ -1120,4 +1123,44 @@ class TestDependabotPythonOwnership:
         assert "gh pr create" in content, (
             "the sync workflow must open a PR instead of committing to main"
         )
-        assert "contents: write" in content
+        assert "git commit" in content
+        assert "git push" in content
+
+    def test_docs_deps_sync_workflow_triggers_include_pull_request_synchronize(self):
+        triggers = self._sync_workflow()["on"]
+        assert "pull_request" in triggers, (
+            "the sync workflow must run on pull_request so it can fix a red "
+            "dependency PR before merge"
+        )
+        assert {"opened", "synchronize", "reopened"} <= set(triggers["pull_request"]["types"])
+        assert triggers["push"]["branches"] == ["main"]
+        assert triggers["schedule"] == [{"cron": "0 6 * * *"}]
+        assert "workflow_dispatch" in triggers
+
+    def test_docs_deps_sync_workflow_can_update_the_pr_branch(self):
+        workflow = self._sync_workflow()
+        assert workflow["permissions"]["contents"] == "write"
+        assert workflow["permissions"]["pull-requests"] == "write"
+        content = DOCS_DEPS_SYNC_WORKFLOW.read_text()
+        assert "github.event.pull_request.head.sha" in content, (
+            "the workflow must check out the PR head commit so the regeneration "
+            "can be pushed to the PR"
+        )
+        assert "refs/heads/${PR_REF}" in content, (
+            "the workflow must push the regenerated file to the dependency PR branch"
+        )
+        assert "--force-with-lease" in content, (
+            "the PR branch push must use a lease to avoid overwriting concurrent commits"
+        )
+
+    def test_docs_deps_sync_workflow_uses_a_ci_triggering_token(self):
+        content = DOCS_DEPS_SYNC_WORKFLOW.read_text()
+        assert "DOCS_DEPS_SYNC_PAT" in content, (
+            "the sync workflow must use a PAT/App token so pushes and PRs trigger CI"
+        )
+        assert "secrets.GITHUB_TOKEN" in content, (
+            "the workflow should fall back to GITHUB_TOKEN when no PAT is configured"
+        )
+        assert "do not start new workflow runs" in content, (
+            "the workflow must warn that GITHUB_TOKEN does not trigger CI"
+        )

@@ -573,9 +573,9 @@ of truth and `requirements-docs.txt` is generated from `uv.lock`:
 The `pip` entry was removed deliberately. With both `uv` and `pip` enabled,
 Dependabot opened duplicate/conflicting PRs for the same package and could bump
 `requirements-docs.txt` without the matching `uv.lock` entry — the drift that
-fails the Docs Deps Check. The `uv` entry now owns the whole Python chain:
-`pyproject.toml` constraints, `uv.lock`, and the generated
-`requirements-docs.txt`.
+fails the Docs Deps Check. The `uv` entry owns `pyproject.toml` constraints and
+`uv.lock`; it does not own the generated `requirements-docs.txt`, which the
+`docs-deps-sync` workflow refreshes from `uv.lock`.
 
 The `uv` entry specifies `target-branch: main` to avoid branch-mismatch issues
 when the default branch resolution differs from the intended merge target.
@@ -594,11 +594,22 @@ dependency bot must never bump it directly.
 3. Run `make check-docs-deps` to confirm the committed file matches.
 
 `.github/workflows/docs-deps-sync.yml` automates steps 2-3: it runs on a
-schedule, on every push to `main`, and via `workflow_dispatch`; it regenerates
-the file and opens (or updates) a `chore/docs-deps-sync` PR when `uv.lock` has
-drifted. If the Docs Deps Check goes red on a dependency PR that touches docs
-dependencies, the committed file is missing its regenerated counterpart — merge
-the sync PR (or run `make update-docs-reqs` locally) before merging.
+schedule, on every push to `main`, on `pull_request`/`synchronize` events, and
+via `workflow_dispatch`. On a dependency PR it regenerates the file and pushes
+the change directly to the PR branch (same-repository PRs only); otherwise it
+opens or updates a `chore/docs-deps-sync` PR when `uv.lock` has drifted. If the
+Docs Deps Check goes red on a dependency PR that touches docs dependencies, the
+committed file is missing its regenerated counterpart — the workflow updates the
+PR branch. If the workflow cannot push (a fork PR, or `DOCS_DEPS_SYNC_PAT` is
+not configured), run `make update-docs-reqs` locally and push the result before
+merging.
+
+The workflow needs a token that can push and open PRs and trigger CI. Store a
+fine-grained PAT as the repository secret `DOCS_DEPS_SYNC_PAT`, limited to this
+repository with Contents read/write and Pull requests read/write. Pushes and PRs
+created with `GITHUB_TOKEN` do not start new workflow runs, so the PR gate would
+not re-run on the regenerated file. If the secret is absent, the workflow falls
+back to `GITHUB_TOKEN` and warns that the PR gate must be re-run manually.
 
 ## 14. Production releases
 
