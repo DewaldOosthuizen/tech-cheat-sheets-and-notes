@@ -233,14 +233,19 @@ DOCS_VENV     := .venv-docs
 DOCS_VENV_BIN := $(DOCS_VENV)/bin
 SITE_DIR      ?= site
 
-$(DOCS_VENV_BIN)/activate: requirements-docs.txt
+# The install-complete sentinel is touched only after both pip installs succeed.
+# Keying docs-venv on $(DOCS_VENV_BIN)/activate would reintroduce the original
+# bug: `python -m venv` creates that file before pip runs, so a failed install
+# leaves a newer activate file and the next make skips the reinstall of a
+# partial venv.
+$(DOCS_VENV)/.installed: requirements-docs.txt
 	@echo "--- creating $(DOCS_VENV) (locked docs dependencies) ---"
 	$(PYTHON) -m venv $(DOCS_VENV)
 	"$(DOCS_VENV_BIN)/pip" install --upgrade pip --quiet
 	"$(DOCS_VENV_BIN)/pip" install -r requirements-docs.txt --quiet
 	@touch $@
 
-docs-venv: $(DOCS_VENV_BIN)/activate ## Create the venv used for docs builds
+docs-venv: $(DOCS_VENV)/.installed ## Create the venv used for docs builds
 
 start: venv ## Serve the documentation site locally with hot reload
 	@echo "--- docs-serve (http://127.0.0.1:8000) ---"

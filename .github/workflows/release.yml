@@ -603,6 +603,7 @@ jobs:
         run: vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
 
       - name: Build Project Artifacts
+        id: deploy-build
         # This is the build that ships: `vercel build` runs the vercel.json
         # buildCommand and produces the deployment payload. The build job's
         # `site` artifact is audit-only and is not downloaded here.
@@ -610,21 +611,29 @@ jobs:
           SITE_URL: ${{ vars.SITE_URL }}
         run: |
           set -euo pipefail
-          SITE_URL="$(scripts/validate-site-url.sh "${SITE_URL:-}")"
-          if [ -n "$SITE_URL" ]; then
-            SITE_URL="$SITE_URL" vercel build --prod --token="${{ secrets.VERCEL_TOKEN }}"
-          else
-            unset SITE_URL
-            vercel build --prod --token="${{ secrets.VERCEL_TOKEN }}"
-          fi
+          # Resolve the origin before building: vars.SITE_URL wins, then SITE_URL
+          # from the Vercel production environment pulled into
+          # .vercel/.env.production.local, then the mkdocs.yml default. The
+          # shared validator rejects a non-http(s) scheme with exit 2, so an
+          # invalid Vercel-env value fails before the deployment payload exists.
+          EXPECTED_ORIGIN="$(scripts/resolve-deploy-origin.sh "${SITE_URL:-}" .vercel/.env.production.local)"
+          echo "expected_origin=$EXPECTED_ORIGIN" >> "$GITHUB_OUTPUT"
+          echo "Deploying with SITE_URL=$EXPECTED_ORIGIN"
+          SITE_URL="$EXPECTED_ORIGIN" vercel build --prod --token="${{ secrets.VERCEL_TOKEN }}"
 
       - name: Assert Vercel build uses configured site URL
+        id: assert_build_output
         # Runs before `vercel deploy` so a wrong origin fails the release
         # instead of shipping production canonicals to a custom domain.
         env:
-          SITE_URL: ${{ vars.SITE_URL }}
+          EXPECTED_ORIGIN: ${{ steps.deploy-build.outputs.expected_origin }}
         run: |
           set -euo pipefail
+
+          if [ -z "${EXPECTED_ORIGIN:-}" ]; then
+            echo "::error::Build step did not produce EXPECTED_ORIGIN"
+            exit 1
+          fi
 
           if [ -f .vercel/output/static/sitemap.xml ]; then
             SITEMAP=.vercel/output/static/sitemap.xml
@@ -638,85 +647,13 @@ jobs:
             echo "::error::Deploy build produced no sitemap/index to assert"
             exit 1
           fi
-          test -f "$SITEMAP"
-          test -f "$INDEX"
 
-          # MkDocs normalizes site_url by appending a trailing slash, so a valid
-          # custom domain without one must not fail this assertion.
-          normalize_origin() {
-            case "$1" in
-              */) printf '%s' "$1" ;;
-              *) printf '%s/' "$1" ;;
-            esac
-          }
+          scripts/assert-build-output.sh \
+            --expected "$EXPECTED_ORIGIN" \
+            --sitemap "$SITEMAP" \
+            --index "$INDEX"
 
-          ACTUAL_ORIGIN="$(grep -oP '<link rel="canonical" href="\K[^"]+' "$INDEX" | head -n 1)"
-          if [ -z "$ACTUAL_ORIGIN" ]; then
-            echo "::error::Built index.html has no canonical link"
-            exit 1
-          fi
-          ACTUAL_ORIGIN="$(normalize_origin "$ACTUAL_ORIGIN")"
-
-          # Read SITE_URL from the production environment that `vercel pull`
-          # downloaded (.vercel/.env.production.local) so the documented
-          # Vercel-env fallback is reconciled with the build instead of being
-          # assumed to equal the GitHub variable.
-          vercel_env_site_url() {
-            local file value
-            for file in .vercel/.env.production.local .env.production.local .env.local; do
-              [ -f "$file" ] || continue
-              value="$(grep -E '^[[:space:]]*(export[[:space:]]+)?SITE_URL=' "$file" | tail -n 1 | cut -d= -f2- || true)"
-              if [ -n "$value" ]; then
-                value="${value%\"}"; value="${value#\"}"
-                value="${value%\'}"; value="${value#\'}"
-                printf '%s' "$value"
-                return 0
-              fi
-            done
-            return 1
-          }
-
-          if [ -n "${SITE_URL:-}" ]; then
-            # vars.SITE_URL is authoritative when set: the build must use it,
-            # not the Vercel environment or the mkdocs.yml default.
-            EXPECTED_ORIGIN="$(normalize_origin "$SITE_URL")"
-            if [ "$ACTUAL_ORIGIN" != "$EXPECTED_ORIGIN" ]; then
-              echo "::error::Deployed canonical is $ACTUAL_ORIGIN, expected $EXPECTED_ORIGIN from vars.SITE_URL"
-              exit 1
-            fi
-          else
-            # vars.SITE_URL is unset: the documented fallback is SITE_URL in the
-            # Vercel production environment. Accept that value, or the default
-            # production origin when Vercel supplies none, but never a third
-            # origin. The default must stay in sync with mkdocs.yml.
-            DEFAULT_ORIGIN="https://tech-cheat-sheets-and-notes.vercel.app/"
-            DEFAULT_ORIGIN="$(normalize_origin "$DEFAULT_ORIGIN")"
-            VERCEL_ORIGIN=""
-            if VERCEL_VALUE="$(vercel_env_site_url)" && [ -n "$VERCEL_VALUE" ]; then
-              VERCEL_ORIGIN="$(normalize_origin "$VERCEL_VALUE")"
-            fi
-            if [ "$ACTUAL_ORIGIN" = "$DEFAULT_ORIGIN" ]; then
-              echo "Deployed canonical uses the default production origin: $ACTUAL_ORIGIN"
-              if [ -n "$VERCEL_ORIGIN" ] && [ "$VERCEL_ORIGIN" != "$DEFAULT_ORIGIN" ]; then
-                echo "::warning::vars.SITE_URL is unset and the Vercel production environment defines SITE_URL=$VERCEL_ORIGIN, but the build used the default origin. The documented Vercel-env fallback did not take effect; verify the deploy."
-              fi
-            elif [ -n "$VERCEL_ORIGIN" ] && [ "$ACTUAL_ORIGIN" = "$VERCEL_ORIGIN" ]; then
-              echo "Deployed canonical uses SITE_URL from the Vercel production environment: $ACTUAL_ORIGIN"
-            else
-              echo "::error::Deployed canonical is $ACTUAL_ORIGIN, which is neither the default production origin ($DEFAULT_ORIGIN) nor SITE_URL from the Vercel production environment (${VERCEL_ORIGIN:-<unset>})"
-              exit 1
-            fi
-          fi
-
-          # Every sitemap entry must live under the deployed origin, so a mixed
-          # preview/production sitemap cannot slip through the canonical check.
-          BAD_LOCS="$(grep -oP '<loc>\K[^<]+' "$SITEMAP" | grep -vF "$ACTUAL_ORIGIN" || true)"
-          if [ -n "$BAD_LOCS" ]; then
-            echo "::error::Sitemap contains URLs outside the deployed origin $ACTUAL_ORIGIN:"
-            printf '%s\n' "$BAD_LOCS"
-            exit 1
-          fi
-          grep -Fq "<loc>${ACTUAL_ORIGIN}</loc>" "$SITEMAP"
+          echo "expected_origin=$EXPECTED_ORIGIN" >> "$GITHUB_OUTPUT"
 
       - name: Deploy Project Artifacts to Vercel
         # --prebuilt tells Vercel to trust the local build output instead of
@@ -725,10 +662,10 @@ jobs:
 
       - name: Summary (deploy)
         env:
-          SITE_URL: ${{ vars.SITE_URL }}
+          EXPECTED_ORIGIN: ${{ steps.assert_build_output.outputs.expected_origin }}
         run: |
           TAG="${{ needs.version-tag-release.outputs.tag }}"
-          FRONTEND_URL="${SITE_URL:-https://tech-cheat-sheets-and-notes.vercel.app/}"
+          FRONTEND_URL="${EXPECTED_ORIGIN:?Build assertion did not produce an expected origin}"
           cat <<EOF >> "$GITHUB_STEP_SUMMARY"
           ## Deployed to Vercel Production
 

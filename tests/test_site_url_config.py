@@ -17,10 +17,13 @@ build proves overrides replace the production origin instead of leaking it.
 These tests pin the two halves of that parity (default resolution and override
 replacement) inside the suite.
 
-The release deploy Build Output assertion runs only in the release workflow with
-Vercel credentials. It is not exercised locally; the PR Gate preview build and
-these tests cover the same MkDocs-level mechanism, and the negative leak test
-proves the leak guard fails when the production origin is present.
+The release deploy Build Output assertion and its origin resolution live in
+`scripts/assert-build-output.sh` and `scripts/resolve-deploy-origin.sh`.
+`tests/test_deploy_build_output.py` runs both against built-output and env-file
+fixtures (default and preview origins, a missing trailing slash, a wrong origin,
+a mixed sitemap, and an invalid Vercel-env value), while this module pins the
+workflow wiring that resolves the origin before `vercel build` and asserts the
+Build Output before `vercel deploy`.
 """
 
 from __future__ import annotations
@@ -397,7 +400,13 @@ def test_release_build_and_deploy_receive_vars_site_url():
     )
     assert ".vercel/output/static/sitemap.xml" in workflow
     assert "index.html" in workflow
-    assert 'FRONTEND_URL="${SITE_URL:-' in workflow
+    assert "scripts/assert-build-output.sh" in workflow
+    assert "scripts/resolve-deploy-origin.sh" in workflow
+    assert "::warning::" not in workflow[assert_index:deploy_step_index], (
+        "The deploy assertion must fail, not warn, when the origin is wrong"
+    )
+    assert 'FRONTEND_URL="${EXPECTED_ORIGIN' in workflow
+    assert "steps.assert_build_output.outputs.expected_origin" in workflow
     assert not re.search(
         r"^\s*-\s*\*\*Frontend URL:\*\*\s*https://tech-cheat-sheets-and-notes\.vercel\.app\s*$",
         workflow,
