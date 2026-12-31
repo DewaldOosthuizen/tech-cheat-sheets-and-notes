@@ -54,7 +54,7 @@ MMD_FILES_VALIDATE := $(shell $(PY) scripts/validate_mermaid.py --discover-mmd)
         python-audit \
         python-test python-test-311 python-test-312 python-test-313 python-test-314 python-test-all \
 		ensure-lychee link-check \
-        start docs-build \
+        start docs-build docs-venv \
         update-docs-reqs check-docs-deps \
         ci ci-full \
         clean
@@ -216,36 +216,55 @@ link-check: ensure-lychee ## Check documentation links using lychee
 # Diagrams are stored as standalone .mmd files in docs/diagrams/ and referenced
 # from the cheat-sheet Markdown files via PyMdown Snippets directives.
 # MkDocs+Material renders Mermaid in-browser; no pre-compilation is required.
+#
+# Docs builds use their own venv with the locked requirements-docs.txt so the
+# MkDocs version matches CI and Vercel. The [dev] extra used by `make venv` is
+# unpinned and serves tests/lint only, so a docs build never resolves a
+# different MkDocs than the release build.
+
+# SITE_URL overrides the mkdocs.yml production origin for previews and custom
+# domains. `scripts/validate-site-url.sh` is the single implementation of the
+# rule: a non-empty value must start with http:// or https://, an empty or unset
+# value is removed from the environment so MkDocs cannot produce an empty
+# sitemap, and an invalid value exits 2 before MkDocs starts. The valid branch
+# uses a command-prefix assignment (not `export SITE_URL`) so the value reaches
+# only the mkdocs process.
+DOCS_VENV     := .venv-docs
+DOCS_VENV_BIN := $(DOCS_VENV)/bin
+SITE_DIR      ?= site
+
+$(DOCS_VENV_BIN)/activate: requirements-docs.txt
+	@echo "--- creating $(DOCS_VENV) (locked docs dependencies) ---"
+	$(PYTHON) -m venv $(DOCS_VENV)
+	"$(DOCS_VENV_BIN)/pip" install --upgrade pip --quiet
+	"$(DOCS_VENV_BIN)/pip" install -r requirements-docs.txt --quiet
+	@touch $@
+
+docs-venv: $(DOCS_VENV_BIN)/activate ## Create the venv used for docs builds
 
 start: venv ## Serve the documentation site locally with hot reload
 	@echo "--- docs-serve (http://127.0.0.1:8000) ---"
 	$(VENV_BIN)/mkdocs serve --dev-addr 127.0.0.1:8000
 
-# SITE_URL overrides the mkdocs.yml production origin for previews and custom
-# domains. A non-empty value must start with http:// or https://; an empty or
-# unset value is removed from the environment before MkDocs runs so it cannot
-# produce an empty sitemap. The valid branch uses a command-prefix assignment
-# (not `export SITE_URL`) so the value reaches only the mkdocs process.
-docs-build: venv ## Build the documentation site in strict mode
+docs-build: docs-venv ## Build the documentation site in strict mode
 	@echo "--- docs-build ---"
-	@if [ -n "$(SITE_URL)" ]; then \
-	  case "$(SITE_URL)" in \
-	    https://*|http://*) ;; \
-	    *) echo "SITE_URL must start with http:// or https://" >&2; exit 2 ;; \
-	  esac; \
-	  SITE_URL="$(SITE_URL)" $(VENV_BIN)/mkdocs build --strict; \
-	else \
-	  unset SITE_URL; \
-	  $(VENV_BIN)/mkdocs build --strict; \
-	fi
+	@set -eu; \
+	  SITE_URL="$$(scripts/validate-site-url.sh "$(SITE_URL)")"; \
+	  if [ -n "$$SITE_URL" ]; then \
+	    SITE_URL="$$SITE_URL" $(DOCS_VENV_BIN)/mkdocs build --strict --site-dir "$(SITE_DIR)"; \
+	  else \
+	    unset SITE_URL; \
+	    $(DOCS_VENV_BIN)/mkdocs build --strict --site-dir "$(SITE_DIR)"; \
+	  fi
 
 # ── Documentation dependency management ───────────────────────────────────────
 # requirements-docs.txt is the single locked, hashed dependency file for
 # documentation builds. It is generated from uv.lock via `uv export` and is
 # the authoritative source consumed by CI (lint.yml docs-build job) and
-# Vercel (vercel.json buildCommand). Local `make venv` installs the full
-# `[dev]` extra which also includes the docs deps, so local and remote
-# builds resolve from the same locked set.
+# Vercel (vercel.json buildCommand). Local `make docs-venv` installs this file
+# into .venv-docs, so local docs builds resolve the same pinned MkDocs as CI
+# and Vercel; `make venv` installs the full `[dev]` extra (which also includes
+# the docs deps) for tests and lint only.
 #
 # To add or update a documentation dependency:
 #   1. Add or edit the package in pyproject.toml [project.optional-dependencies] docs
@@ -298,7 +317,7 @@ ci-full: ci link-check ## Run the full pipeline including link checks
 
 # ── Clean ─────────────────────────────────────────────────────────────────────
 clean: ## Remove virtual environments, dependencies, and build artifacts
-	rm -rf $(VENV) .venv-311 .venv-312 .venv-313 .venv-314
+	rm -rf $(VENV) .venv-docs .venv-311 .venv-312 .venv-313 .venv-314
 	rm -rf .tools/
 	rm -rf node_modules
 	rm -rf site/

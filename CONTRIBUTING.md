@@ -624,22 +624,32 @@ make docs-build SITE_URL=                              # empty value == unset
 A non-empty value must start with `http://` or `https://`; an empty value is
 unset and builds the default production site. An invalid prefix (for example
 `ftp://example.com`) exits with status 2 before MkDocs starts and leaves no
-build output. The recipe deliberately uses a command-prefix assignment
-(`SITE_URL="$(SITE_URL)" ...`) rather than an exported variable, and unsets
-`SITE_URL` in the fallback branch so an empty value cannot reach MkDocs and
-produce an empty sitemap with no canonical link. A direct `mkdocs build` with
-an empty `SITE_URL` in the environment is not guarded.
+build output. The rule lives in `scripts/validate-site-url.sh`, which
+`make docs-build` and both release workflow jobs call, so the allowed schemes,
+unset behaviour and exit code cannot drift between them. The recipe deliberately
+uses a command-prefix assignment (`SITE_URL="$(SITE_URL)" ...`) rather than an
+exported variable, and unsets `SITE_URL` in the fallback branch so an empty
+value cannot reach MkDocs and produce an empty sitemap with no canonical link.
+Docs builds use `.venv-docs` with the locked `requirements-docs.txt`, matching
+CI and Vercel; `make venv` remains the dev environment for tests and lint. A
+direct `mkdocs build` with an empty `SITE_URL` in the environment is not guarded.
 
 The PR Gate `docs-build` job asserts the default build, a preview override, the
 empty fallback, and the invalid-prefix exit-2 guard against the generated
-sitemap and the canonical link in the built `index.html`. The release build job and the
-deploy job's own `vercel build --prod` both receive `vars.SITE_URL`. The deploy
-job is the build that ships; the build job's `site` artifact is audit-only and
-no job downloads it. If `vars.SITE_URL` is not set, set `SITE_URL` in the
-Vercel project's production environment as the fallback; `vercel.json`
-intentionally has no duplicate default. After a custom-domain release, load the
-deployed site and confirm the canonical link and the `/sitemap.xml` `<loc>`
-values use the custom origin.
+sitemap and the canonical link in the built `index.html`. It sets up the same
+locked `.venv-docs` and runs every build through `make docs-build`, so those
+assertions exercise the exact Makefile path, including the unset fallback and
+the exit-2 guard, rather than a standalone MkDocs build. The release build job
+and the deploy job's own `vercel build --prod` both receive `vars.SITE_URL`.
+The deploy job is the build that ships; the build job's `site` artifact is
+audit-only and no job downloads it. If `vars.SITE_URL` is not set, set
+`SITE_URL` in the Vercel project's production environment as the fallback;
+`vercel.json` intentionally has no duplicate default. The deploy assertion
+reads the canonical from the built output and, when `vars.SITE_URL` is unset,
+accepts `SITE_URL` from the Vercel production environment that `vercel pull`
+downloaded, so that documented fallback is not rejected. After a custom-domain
+release, load the deployed site and confirm the canonical link and the
+`/sitemap.xml` `<loc>` values use the custom origin.
 
 Verify locally:
 

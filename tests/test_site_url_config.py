@@ -1,10 +1,12 @@
 """Static and build-level contract tests for issue #439.
 
 `SITE_URL` must be the single overridable input for MkDocs' `site_url`: the
-repository default stays the production origin, `make docs-build` forwards a
-non-empty value as a command-prefix assignment only (there is deliberately no
-`export SITE_URL` statement), an empty value is unset, and an invalid scheme
-exits 2 before MkDocs starts.
+repository default stays the production origin, `make docs-build` and the
+release jobs validate it through `scripts/validate-site-url.sh` (a non-empty
+value must start with http:// or https://, an empty value is unset, and an
+invalid scheme exits 2 before MkDocs starts), and the recipe forwards a valid
+value as a command-prefix assignment only (there is deliberately no
+`export SITE_URL` statement).
 
 The build-level tests build the real site with `SITE_URL` unset and with the
 production origin set explicitly, then compare URL-bearing output. The unset
@@ -12,9 +14,8 @@ build exercises the `!ENV` default; the explicit build proves that default
 resolves byte-identically to the documented production origin. The preview
 build proves overrides replace the production origin instead of leaking it.
 
-AC-2 parity is additionally demonstrated by the task's `/tmp/site-before` vs
-`/tmp/site-after` diff; these tests pin the two halves of that parity (default
-resolution and override replacement) inside the suite.
+These tests pin the two halves of that parity (default resolution and override
+replacement) inside the suite.
 
 The release deploy Build Output assertion runs only in the release workflow with
 Vercel credentials. It is not exercised locally; the PR Gate preview build and
@@ -31,6 +32,8 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
+from conftest import _env_tag_constructor  # noqa: F401  (registers the !ENV tag)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -44,6 +47,7 @@ MAKEFILE = REPO_ROOT / "Makefile"
 PR_GATE = REPO_ROOT / ".github" / "workflows" / "pr-gate.yml"
 RELEASE = REPO_ROOT / ".github" / "workflows" / "release.yml"
 VERCEL_JSON = REPO_ROOT / "vercel.json"
+SITE_URL_SCRIPT = REPO_ROOT / "scripts" / "validate-site-url.sh"
 
 SITE_URL_COMMENT_LINES = [
     "# SITE_URL overrides the production origin for previews and custom domains.",
@@ -59,7 +63,7 @@ def _read(path: Path) -> str:
 def _docs_build_recipe() -> str:
     """Return the tab-indented recipe lines of the `docs-build` target."""
     recipe = _read(MAKEFILE)
-    match = re.search(r"^docs-build: venv[^\n]*\n((?:\t[^\n]*\n?)+)", recipe, re.MULTILINE)
+    match = re.search(r"^docs-build:[^\n]*\n((?:\t[^\n]*\n?)+)", recipe, re.MULTILINE)
     assert match, "Could not locate the docs-build target recipe in the Makefile"
     return match.group(1)
 
@@ -127,6 +131,77 @@ def _read_url_bearing_outputs(site_dir: Path) -> dict[str, str]:
     }
 
 
+def _resolve_site_url_from_config() -> str:
+    """Resolve the `site_url` entry in mkdocs.yml through the `!ENV` tag.
+
+    Only the site_url line is parsed so the unrelated `!!python/name` tag in
+    the Markdown extensions does not affect the fixture loader.
+    """
+    line = next(
+        (line for line in _read(MK_CONFIG).splitlines() if line.startswith("site_url:")),
+        None,
+    )
+    assert line is not None, "mkdocs.yml has no site_url entry"
+    return yaml.safe_load(line + "\n")["site_url"]
+
+
+def _fake_docs_venv(tmp_path: Path) -> Path:
+    """Create a minimal docs venv whose mkdocs wraps the test interpreter.
+
+    The Makefile normally creates `.venv-docs` and installs
+    `requirements-docs.txt` when its sentinel is missing. These tests exercise
+    the recipe and validator, not the install, so a pre-seeded venv with a
+    wrapper around the already-installed MkDocs avoids a network install in the
+    unit suite. The sentinel keeps the Makefile from re-running the install.
+    """
+    venv = tmp_path / "docs-venv"
+    bin_dir = venv / "bin"
+    bin_dir.mkdir(parents=True)
+    mkdocs = bin_dir / "mkdocs"
+    mkdocs.write_text(f'#!/usr/bin/env bash\nexec {sys.executable} -m mkdocs "$@"\n')
+    mkdocs.chmod(0o755)
+    (bin_dir / "activate").touch()
+    return venv
+
+
+def _run_docs_build(
+    tmp_path: Path, *, site_url: str | None, site_dir: Path
+) -> subprocess.CompletedProcess[str]:
+    """Run the real `make docs-build` recipe against a pre-seeded docs venv."""
+    env = os.environ.copy()
+    env.pop("SITE_URL", None)
+    command = [
+        "make",
+        "-C",
+        str(REPO_ROOT),
+        "docs-build",
+        f"DOCS_VENV={tmp_path / 'docs-venv'}",
+        f"SITE_DIR={site_dir}",
+    ]
+    if site_url is not None:
+        command.append(f"SITE_URL={site_url}")
+    return subprocess.run(
+        command,
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_env_tag_constructor_matches_mkdocs_for_empty_string(monkeypatch):
+    """SITE_URL='' resolves to '' like MkDocs, not to the production default."""
+    monkeypatch.setenv("SITE_URL", "")
+    assert _resolve_site_url_from_config() == ""
+
+
+def test_env_tag_constructor_uses_default_when_unset(monkeypatch):
+    """An unset SITE_URL resolves to the documented production origin."""
+    monkeypatch.delenv("SITE_URL", raising=False)
+    assert _resolve_site_url_from_config() == PROD_ORIGIN
+
+
 def test_mkdocs_uses_env_override_with_production_default():
     """mkdocs.yml must resolve SITE_URL and fall back to the production origin."""
     lines = _read(MK_CONFIG).splitlines()
@@ -150,44 +225,118 @@ def test_mkdocs_uses_env_override_with_production_default():
     )
 
 
-def test_makefile_docs_build_uses_command_prefix_and_unset():
-    """The recipe must use the prefix form and unset the variable in the else branch.
-
-    The contract is the actual command-prefix form
-    `SITE_URL="$(SITE_URL)" $(VENV_BIN)/mkdocs build --strict`; a literal
-    `export SITE_URL` assertion would be wrong because the recipe deliberately
-    contains no export statement and uses the prefix assignment instead.
-    """
+def test_makefile_docs_build_delegates_validation_to_shared_script():
+    """The recipe must call the shared validator and unset SITE_URL in the fallback."""
     recipe = _docs_build_recipe()
 
-    assert 'SITE_URL="$(SITE_URL)" $(VENV_BIN)/mkdocs build --strict' in recipe, (
-        "The valid branch must pass SITE_URL as a command-prefix assignment, "
-        "not as an exported variable"
+    assert 'scripts/validate-site-url.sh "$(SITE_URL)"' in recipe, (
+        "The recipe must resolve SITE_URL through the shared validator"
     )
     assert "unset SITE_URL;" in recipe, (
         "The else branch must unset SITE_URL so an empty value cannot reach MkDocs"
     )
-    assert "mkdocs build --strict" in recipe
-    assert "case" in recipe and "https://*|http://*" in recipe
-    assert "SITE_URL must start with http:// or https://" in recipe
-    assert "exit 2" in recipe
-
-    # The comment above the target explains the prefix form; assert it exists so
-    # the rationale is not lost during future edits.
-    makefile = _read(MAKEFILE)
-    assert "not `export SITE_URL`" in makefile or "not export SITE_URL" in makefile
+    assert "$(DOCS_VENV_BIN)/mkdocs build --strict" in recipe
+    assert "--site-dir" in recipe
     assert not re.search(r"^\s*export\s+SITE_URL\b", recipe, re.MULTILINE), (
         "The recipe must not contain an export SITE_URL statement"
     )
 
+    # The rule itself lives in the script; assert it is explicit there so the
+    # allowed schemes, unset behaviour and exit code are not duplicated in the
+    # Makefile or the workflows.
+    script = _read(SITE_URL_SCRIPT)
+    assert "SITE_URL must start with http:// or https://" in script
+    assert "https://*|http://*" in script
+    assert "exit 2" in script
 
-def test_makefile_docs_build_rejects_invalid_prefix_before_build():
-    """An invalid scheme must exit 2 and never start a MkDocs build."""
-    recipe = _docs_build_recipe()
 
-    assert "SITE_URL must start with http:// or https://" in recipe
-    assert "exit 2" in recipe
-    assert "Building documentation" not in recipe
+def test_site_url_validator_accepts_valid_values():
+    for value in ("https://example.com", "http://localhost:8000/", "https://example.com/a/b?x=1"):
+        result = subprocess.run(
+            ["bash", str(SITE_URL_SCRIPT), value],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == value
+
+
+def test_site_url_validator_treats_empty_as_unset():
+    result = subprocess.run(
+        ["bash", str(SITE_URL_SCRIPT), ""],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert result.stdout == ""
+
+
+def test_site_url_validator_rejects_invalid_prefix():
+    result = subprocess.run(
+        ["bash", str(SITE_URL_SCRIPT), INVALID_PREFIX],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "SITE_URL must start with http:// or https://" in result.stderr
+
+
+def test_site_url_validator_reads_environment_without_argument():
+    env = os.environ.copy()
+    env["SITE_URL"] = INVALID_PREFIX
+    result = subprocess.run(
+        ["bash", str(SITE_URL_SCRIPT)],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "SITE_URL must start with http:// or https://" in result.stderr
+
+    env.pop("SITE_URL")
+    result = subprocess.run(
+        ["bash", str(SITE_URL_SCRIPT)],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert result.stdout == ""
+
+
+def test_makefile_docs_build_rejects_invalid_prefix_before_build(tmp_path: Path):
+    """An invalid scheme exits 2 and never starts a MkDocs build."""
+    site_dir = tmp_path / "site"
+    result = _run_docs_build(tmp_path, site_url=INVALID_PREFIX, site_dir=site_dir)
+    combined = result.stdout + result.stderr
+
+    assert result.returncode == 2, combined
+    assert "SITE_URL must start with http:// or https://" in combined
+    assert "Building documentation" not in combined
+    assert not (site_dir / "sitemap.xml").exists(), (
+        "An invalid SITE_URL must not produce build artifacts"
+    )
+
+
+@pytest.mark.parametrize("site_url", [None, ""])
+def test_makefile_docs_build_empty_site_url_falls_back_to_production(
+    tmp_path: Path, site_url: str | None
+):
+    """An empty/unset SITE_URL builds the default production site, not an empty sitemap."""
+    site_dir = tmp_path / "site"
+    result = _run_docs_build(tmp_path, site_url=site_url, site_dir=site_dir)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    sitemap = (site_dir / "sitemap.xml").read_text(encoding="utf-8")
+    index = (site_dir / "index.html").read_text(encoding="utf-8")
+    assert f"<loc>{PROD_ORIGIN}</loc>" in sitemap
+    assert f'<link rel="canonical" href="{PROD_ORIGIN}">' in index
 
 
 def test_pr_gate_docs_build_has_default_preview_empty_and_invalid_steps():
@@ -205,6 +354,16 @@ def test_pr_gate_docs_build_has_default_preview_empty_and_invalid_steps():
     assert "sitemap.xml" in workflow
     assert "canonical" in workflow
     assert "SITE_URL" in workflow
+
+    # The job must use one locked toolchain: `make docs-venv` installs the
+    # locked requirements-docs.txt and every build goes through the Makefile,
+    # so the PR Gate never mixes the system/dev MkDocs with the release build.
+    assert "make docs-venv" in workflow
+    assert "make docs-build" in workflow
+    docs_job = workflow.split("  docs-build:", 1)[1].split("  # 9. Summary job", 1)[0]
+    assert "mkdocs build --strict" not in docs_job, (
+        "The PR Gate docs job must build through the Makefile, not a standalone mkdocs"
+    )
 
     # The summary job must still depend on docs-build and must not be renamed.
     summary_section = workflow.split("pr-gate-summary:", 1)[1]
@@ -279,8 +438,8 @@ def json_build_command(vercel_json: str) -> str:
 
 def test_default_build_matches_explicit_production_build(tmp_path: Path):
     """AC-2: the unset default must produce the same URL-bearing output as the
-    explicit production origin. The pre/post /tmp diff is recorded in the PR;
-    this test pins the config-resolution half of that parity."""
+    explicit production origin. This test pins the config-resolution half of
+    that parity inside the suite."""
     assert _build_site(tmp_path / "default", None) is not None
     default_files = _site_files(tmp_path / "default" / "site")
     explicit_files = _site_files(_build_site(tmp_path / "explicit", PROD_ORIGIN))

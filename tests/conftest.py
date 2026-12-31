@@ -25,9 +25,14 @@ def _env_tag_constructor(loader: yaml.SafeLoader, tag_suffix: str, node: yaml.No
     `mkdocs.yml` uses `!ENV` so builds can override `site_url`. Fixtures load
     the file with a plain `SafeLoader`, which does not know the tag; resolve it
     the same way MkDocs does so the effective configuration is visible to tests.
+
+    MkDocs uses the empty string when the variable is set to empty (it does not
+    fall back to the default), so this resolver intentionally does not treat an
+    empty value as unset. That is also why `make docs-build` unsets SITE_URL
+    before invoking MkDocs instead of passing an empty value through.
     """
     key, default = loader.construct_sequence(node, deep=True)
-    return os.environ.get(str(key)) or default
+    return os.environ.get(str(key), default)
 
 
 yaml.SafeLoader.add_multi_constructor("!ENV", _env_tag_constructor)
