@@ -628,9 +628,10 @@ the default production site. An invalid prefix (for example
 starts and leaves no build output. The rule lives in `scripts/validate-site-url.sh`, which
 `make docs-build` and both release workflow jobs call, so the allowed schemes,
 host requirement, whitespace rejection, unset behaviour and exit code cannot
-drift between them. The recipe deliberately
-uses a command-prefix assignment (`SITE_URL="$(SITE_URL)" ...`) rather than an
-exported variable, and unsets `SITE_URL` in the fallback branch so an empty
+drift between them. The recipe captures the command-line value in
+`SITE_URL_RAW` with `$(value)` so make does not expand `$` or `$(shell ...)`
+in it, passes the validated value as a command-prefix assignment (not an
+exported `SITE_URL`), and unsets `SITE_URL` in the fallback branch so an empty
 value cannot reach MkDocs and produce an empty sitemap with no canonical link.
 Docs builds use `.venv-docs` with the locked `requirements-docs.txt`, matching
 CI and Vercel; `make venv` remains the dev environment for tests and lint. A

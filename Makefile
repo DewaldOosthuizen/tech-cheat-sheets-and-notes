@@ -227,12 +227,24 @@ link-check: ensure-lychee ## Check documentation links using lychee
 # rule: a non-empty value must be an absolute http(s) URL with a host and no
 # whitespace or control characters; an empty or unset value is removed from the
 # environment so MkDocs cannot produce an empty sitemap, and an invalid value
-# exits 2 before MkDocs starts. The valid branch uses a command-prefix
-# assignment (not `export SITE_URL`) so the value reaches only the mkdocs
-# process.
+# exits 2 before MkDocs starts. The valid branch passes the validated value as
+# a command-prefix assignment (not `export SITE_URL`) so it reaches only the
+# mkdocs process.
+#
+# SITE_URL_RAW captures the command-line value before make expands it in
+# recipes. $(value) returns the raw text without expanding $, so a value such
+# as "https://example.com/pricing$year" survives; exporting it as a normal
+# variable also avoids make mangling command-line variables, which would turn
+# $year into ear and execute $(shell ...) in the recipe. undefine/unexport
+# SITE_URL keeps make from re-expanding the command-line value (and running a
+# shell function embedded in it) in any other recipe, including prerequisites.
 DOCS_VENV     := .venv-docs
 DOCS_VENV_BIN := $(DOCS_VENV)/bin
 SITE_DIR      ?= site
+SITE_URL_RAW  := $(value SITE_URL)
+undefine SITE_URL
+unexport SITE_URL
+export SITE_URL_RAW
 
 # The install-complete sentinel is touched only after both pip installs succeed.
 # Keying docs-venv on $(DOCS_VENV_BIN)/activate would reintroduce the original
@@ -250,12 +262,19 @@ docs-venv: $(DOCS_VENV)/.installed ## Create the venv used for docs builds
 
 start: venv ## Serve the documentation site locally with hot reload
 	@echo "--- docs-serve (http://127.0.0.1:8000) ---"
-	$(VENV_BIN)/mkdocs serve --dev-addr 127.0.0.1:8000
+	@set -eu; \
+	  SITE_URL="$$(scripts/validate-site-url.sh "$$SITE_URL_RAW")"; \
+	  if [ -n "$$SITE_URL" ]; then \
+	    SITE_URL="$$SITE_URL" $(VENV_BIN)/mkdocs serve --dev-addr 127.0.0.1:8000; \
+	  else \
+	    unset SITE_URL; \
+	    $(VENV_BIN)/mkdocs serve --dev-addr 127.0.0.1:8000; \
+	  fi
 
 docs-build: docs-venv ## Build the documentation site in strict mode
 	@echo "--- docs-build ---"
 	@set -eu; \
-	  SITE_URL="$$(scripts/validate-site-url.sh "$(SITE_URL)")"; \
+	  SITE_URL="$$(scripts/validate-site-url.sh "$$SITE_URL_RAW")"; \
 	  if [ -n "$$SITE_URL" ]; then \
 	    SITE_URL="$$SITE_URL" $(DOCS_VENV_BIN)/mkdocs build --strict --site-dir "$(SITE_DIR)"; \
 	  else \

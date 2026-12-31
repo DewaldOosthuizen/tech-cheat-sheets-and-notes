@@ -5,8 +5,10 @@ repository default stays the production origin, `make docs-build` and the
 release jobs validate it through `scripts/validate-site-url.sh` (a non-empty
 value must be an absolute http(s) URL with a host and no whitespace or control
 characters, an empty value is unset, and an invalid scheme exits 2 before
-MkDocs starts), and the recipe forwards a valid value as a command-prefix
-assignment only (there is deliberately no `export SITE_URL` statement).
+MkDocs starts), and the recipe captures the command-line value in
+`SITE_URL_RAW` with `$(value)` so make does not expand it as make syntax, then
+passes the validated value as a command-prefix assignment only (there is
+deliberately no `export SITE_URL` statement).
 
 The build-level tests build the real site with `SITE_URL` unset and with the
 production origin set explicitly, then compare URL-bearing output. The unset
@@ -276,9 +278,17 @@ def test_mkdocs_uses_env_override_with_production_default():
 def test_makefile_docs_build_delegates_validation_to_shared_script():
     """The recipe must call the shared validator and unset SITE_URL in the fallback."""
     recipe = _docs_build_recipe()
+    makefile = _read(MAKEFILE)
 
-    assert 'scripts/validate-site-url.sh "$(SITE_URL)"' in recipe, (
-        "The recipe must resolve SITE_URL through the shared validator"
+    assert "SITE_URL_RAW" in makefile
+    assert "export SITE_URL_RAW" in makefile
+    assert "undefine SITE_URL" in makefile
+    assert "unexport SITE_URL" in makefile
+    assert 'scripts/validate-site-url.sh "$$SITE_URL_RAW"' in recipe, (
+        "The recipe must resolve the raw SITE_URL through the shared validator"
+    )
+    assert not re.search(r"\$\(SITE_URL[^)]*\)", recipe), (
+        "The recipe must not interpolate SITE_URL as make syntax; use SITE_URL_RAW"
     )
     assert "unset SITE_URL;" in recipe, (
         "The else branch must unset SITE_URL so an empty value cannot reach MkDocs"
@@ -289,13 +299,18 @@ def test_makefile_docs_build_delegates_validation_to_shared_script():
         "The recipe must not contain an export SITE_URL statement"
     )
 
-    # The rule itself lives in the script; assert it is explicit there so the
-    # allowed schemes, unset behaviour and exit code are not duplicated in the
-    # Makefile or the workflows.
+    # The rule itself lives in the script; assert it parses with urllib.parse
+    # rather than stripping schemes, so the allowed schemes, host requirement,
+    # unset behaviour and exit code are not duplicated in the Makefile or the
+    # workflows.
     script = _read(SITE_URL_SCRIPT)
-    assert "SITE_URL must start with http:// or https://" in script
-    assert "https://*|http://*" in script
+    assert "must start with http:// or https://" in script
+    assert "urllib.parse" in script
+    assert "urlsplit" in script
     assert "exit 2" in script
+    assert "#${value#http://}" not in script, (
+        "The validator must not strip schemes with sequential # substitutions"
+    )
 
 
 def test_site_url_validator_accepts_valid_values():
@@ -331,6 +346,38 @@ def test_site_url_validator_rejects_invalid_prefix():
     assert result.returncode == 2
     assert result.stdout == ""
     assert "SITE_URL must start with http:// or https://" in result.stderr
+
+
+def test_site_url_validator_accepts_uppercase_scheme_and_normalizes_it():
+    """The scheme is matched case-insensitively and normalized to lowercase."""
+    result = subprocess.run(
+        ["bash", str(SITE_URL_SCRIPT), "HTTPS://Example.com/Team/"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "https://Example.com/Team/"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http://https://example.com",
+        "https://http://example.com",
+    ],
+)
+def test_site_url_validator_rejects_second_scheme_in_authority(value):
+    """A second scheme smuggled into the authority is malformed, not a host."""
+    result = subprocess.run(
+        ["bash", str(SITE_URL_SCRIPT), value],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2, result.stderr
+    assert result.stdout == ""
+    assert "valid host and port" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -430,6 +477,39 @@ def test_makefile_docs_build_rejects_whitespace_before_build(tmp_path: Path):
     assert not (site_dir / "sitemap.xml").exists(), (
         "An invalid SITE_URL must not produce build artifacts"
     )
+
+
+def test_makefile_docs_build_preserves_dollar_in_site_url(tmp_path: Path):
+    """A $ in SITE_URL must survive make expansion and reach the build."""
+    site_dir = tmp_path / "site"
+    result = _run_docs_build(
+        tmp_path,
+        site_url="https://example.com/pricing$year",
+        site_dir=site_dir,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    sitemap = (site_dir / "sitemap.xml").read_text(encoding="utf-8")
+    assert "pricing$year" in sitemap, "make expanded $year in SITE_URL"
+    assert "pricingear" not in sitemap, "make consumed $y as a single-character variable"
+
+
+def test_makefile_docs_build_does_not_execute_shell_functions_in_site_url(
+    tmp_path: Path,
+):
+    """A $(shell ...) in SITE_URL must be data, not make code executed by the build."""
+    sentinel = tmp_path / "sentinel"
+    site_dir = tmp_path / "site"
+    # Space-free so the value is a valid URL and the validator accepts it; the
+    # old recipe's $(SITE_URL) expansion would run the shell function and
+    # create the sentinel.
+    result = _run_docs_build(
+        tmp_path,
+        site_url=f"https://example.com/$(shell${{IFS}}touch${{IFS}}{sentinel})",
+        site_dir=site_dir,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not sentinel.exists(), "make expanded $(shell ...) inside SITE_URL"
 
 
 @pytest.mark.parametrize("site_url", [None, ""])
