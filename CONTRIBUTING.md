@@ -625,10 +625,12 @@ make docs-build SITE_URL=                              # empty value == unset
 A non-empty value must be an absolute `http://` or `https://` URL with a host
 and, if present, a port in the range 0-65535. A URL without a port such as
 `https://example.com` is valid. It must not contain whitespace or control
-characters, a backslash, a query string, a fragment, or userinfo (credentials
-such as `https://user:pass@example.com/`); each of those makes MkDocs emit a
-canonical or sitemap entry whose origin differs from the value you typed, or
-publishes credentials into a public artifact. An empty value is unset and
+characters, a backslash, a query string, a fragment, userinfo (credentials
+such as `https://user:pass@example.com/`), or an ampersand, a double quote,
+`<` or `>` (HTML-significant characters MkDocs emits unescaped in the
+canonical attribute); each of those makes MkDocs emit a canonical or sitemap
+entry whose origin differs from the value you typed, publishes credentials
+into a public artifact, or produces malformed HTML. An empty value is unset and
 builds the default production site. Any other invalid value — for example
 `ftp://example.com` or `https://` — exits with status 2 before MkDocs starts;
 it does not write new build output, but a stale `site/` from an earlier build

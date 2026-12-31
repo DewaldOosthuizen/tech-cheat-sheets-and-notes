@@ -121,6 +121,44 @@ for element in root.iter():
 PY
 }
 
+# Print the href of the first canonical link in INDEX.
+#
+# The document is parsed with html.parser rather than a quote-delimited grep:
+# a " inside the href would truncate the text match, and character references
+# would stay encoded. HTMLParser decodes character references in attribute
+# values and handles any attribute order or quoting style.
+canonical_href() {
+  "${PYTHON_BIN}" - "$1" <<'PY'
+import sys
+from html.parser import HTMLParser
+
+
+class _CanonicalLinkParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.hrefs: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() != "link":
+            return
+        values = {name.lower(): value for name, value in attrs if value is not None}
+        rel = values.get("rel", "")
+        if "canonical" in {part.strip().lower() for part in rel.split()}:
+            href = values.get("href")
+            if href is not None:
+                self.hrefs.append(href)
+
+
+parser = _CanonicalLinkParser()
+with open(sys.argv[1], encoding="utf-8", errors="replace") as handle:
+    parser.feed(handle.read())
+
+if not parser.hrefs:
+    sys.exit(1)
+print(parser.hrefs[0])
+PY
+}
+
 # Return 0 when ACTUAL is under EXPECTED: same scheme and host, and when
 # EXPECTED has a path, ACTUAL's path starts with it. EXPECTED is normalized to
 # end with "/", so a path prefix always has a "/" boundary — /team/ matches
@@ -165,7 +203,7 @@ for file in "$sitemap" "$index"; do
   fi
 done
 
-actual="$(grep -oP '<link rel="canonical" href="\K[^"]+' "$index" | head -n 1 || true)"
+actual="$(canonical_href "$index" || true)"
 if [ -z "$actual" ]; then
   echo "::error::$index does not contain a canonical link" >&2
   exit 1

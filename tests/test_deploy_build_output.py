@@ -450,6 +450,37 @@ def test_assert_build_output_rejects_invalid_expected_origin(tmp_path: Path):
     assert "not a valid http(s) URL" in result.stderr
 
 
+def test_assert_build_output_parses_canonical_with_reordered_attributes(tmp_path: Path):
+    """The canonical link is parsed as HTML, not matched by a fixed attribute order."""
+    index = tmp_path / "index.html"
+    sitemap = tmp_path / "sitemap.xml"
+    index.write_text(
+        "<!doctype html><html><head>"
+        '<meta charset="utf-8">'
+        '<link href="https://preview.example.com/team/" rel="canonical">'
+        "</head><body></body></html>\n",
+        encoding="utf-8",
+    )
+    sitemap.write_text(
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        "<url><loc>https://preview.example.com/team/</loc></url>"
+        "</urlset>\n",
+        encoding="utf-8",
+    )
+
+    result = _run(
+        ASSERT,
+        "--expected",
+        PREVIEW_ORIGIN,
+        "--sitemap",
+        str(sitemap),
+        "--index",
+        str(index),
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
 def test_assert_build_output_rejects_missing_files(tmp_path: Path):
     result = _run(
         ASSERT,

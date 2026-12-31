@@ -260,15 +260,20 @@ $(DOCS_VENV)/.installed: requirements-docs.txt
 
 docs-venv: $(DOCS_VENV)/.installed ## Create the venv used for docs builds
 
-start: venv ## Serve the documentation site locally with hot reload
+# Docs builds and `make start` use their own venv with the locked
+# requirements-docs.txt so the MkDocs version matches CI and Vercel. The [dev]
+# extra used by `make venv` is unpinned and serves tests/lint only, so a docs
+# build or preview server never resolves a different MkDocs than the release
+# build.
+start: docs-venv ## Serve the documentation site locally with hot reload
 	@echo "--- docs-serve (http://127.0.0.1:8000) ---"
 	@set -eu; \
 	  SITE_URL="$$(scripts/validate-site-url.sh "$$SITE_URL_RAW")"; \
 	  if [ -n "$$SITE_URL" ]; then \
-	    SITE_URL="$$SITE_URL" $(VENV_BIN)/mkdocs serve --dev-addr 127.0.0.1:8000; \
+	    SITE_URL="$$SITE_URL" $(DOCS_VENV_BIN)/mkdocs serve --dev-addr 127.0.0.1:8000; \
 	  else \
 	    unset SITE_URL; \
-	    $(VENV_BIN)/mkdocs serve --dev-addr 127.0.0.1:8000; \
+	    $(DOCS_VENV_BIN)/mkdocs serve --dev-addr 127.0.0.1:8000; \
 	  fi
 
 docs-build: docs-venv ## Build the documentation site in strict mode

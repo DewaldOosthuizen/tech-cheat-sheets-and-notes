@@ -10,14 +10,18 @@
 # Prints the value MkDocs should receive — empty when SITE_URL is unset or
 # empty — and exits 0. A non-empty value must be an absolute http(s) URL with
 # a host and, if present, a port in range 0-65535. It must not contain
-# whitespace, control characters, backslashes, a query string, a fragment or
-# userinfo (credentials such as "https://user:pass@example.com/"). Each is
+# whitespace, control characters, backslashes, a query string, a fragment,
+# userinfo (credentials such as "https://user:pass@example.com/") or an
+# ampersand, a double quote, "<" or ">". Each is
 # rejected because MkDocs canonicalizes and sitemap-encodes such input
 # inconsistently: a query or fragment on site_url produces a root <loc> that
 # does not match its children, a backslash is normalized by browsers to "/" so
-# the emitted origin would differ from the one the operator typed, and userinfo
+# the emitted origin would differ from the one the operator typed, userinfo
 # is easy to miss in logs or in the value that lands in sitemap.xml and the
-# canonical link, leaking credentials into a public artifact. A reason is
+# canonical link, leaking credentials into a public artifact, and an
+# ampersand, double quote or angle brackets can make the canonical href parse
+# differently from the URL text or produce invalid HTML; the sitemap XML
+# escapes its text separately. A reason is
 # printed to stderr and the exit status is 2, so the caller can abort before
 # MkDocs starts. The caller assigns the output and passes it as a
 # command-prefix assignment (or unsets it) so the value reaches only the build
@@ -43,13 +47,6 @@ else
 fi
 
 if [ -n "$value" ]; then
-  case "$value" in
-    *[[:space:][:cntrl:]]*)
-      echo "SITE_URL must not contain whitespace or control characters" >&2
-      exit 2
-      ;;
-  esac
-
   PYTHON_BIN=python3
   command -v "$PYTHON_BIN" >/dev/null 2>&1 || PYTHON_BIN=python
   "$PYTHON_BIN" - "$value" <<'PY'
@@ -69,6 +66,15 @@ def valid_port(text: str) -> bool:
     if not text.isascii() or not text.isdigit():
         return False
     return 0 <= int(text) <= 65535
+
+
+# Reject whitespace and control characters with explicit codepoint checks so
+# the rule is identical under every locale. A bash [[:space:]] pre-check is
+# locale-dependent and accepts NBSP (U+00A0) and other Unicode spaces under
+# LC_ALL=C, which would make the same SITE_URL validate in one environment
+# and be rejected in another.
+if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
+    fail("must not contain whitespace or control characters")
 
 
 try:
@@ -101,6 +107,19 @@ if "@" in parts.netloc:
 # assertion rejects it. Neither belongs in a base URL.
 if parts.query or parts.fragment:
     fail("must not include a query string or fragment")
+
+# A double quote would terminate the double-quoted canonical attribute early,
+# and "<" / ">" are invalid in an attribute value. A raw "&" can also start a
+# character reference (MkDocs does not escape it in the canonical, though it
+# does in the sitemap), so all four are rejected: the build must not contain
+# malformed HTML or a canonical that a browser decodes differently. This runs
+# after the query/fragment check so a value with both is reported for the
+# query first, which is the more specific rule.
+if "&" in value or '"' in value or "<" in value or ">" in value:
+    fail(
+        "must not contain HTML-significant characters (&, double quote, < or >) "
+        "that MkDocs emits unescaped in HTML attributes or XML text"
+    )
 
 # urlsplit splits the authority at the first '/', '?' or '#'. Validate the
 # authority itself so a second scheme smuggled into it

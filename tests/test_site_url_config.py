@@ -309,10 +309,28 @@ def test_makefile_docs_build_delegates_validation_to_shared_script():
     assert "must start with http:// or https://" in script
     assert "urllib.parse" in script
     assert "urlsplit" in script
-    assert "exit 2" in script
+    assert "sys.exit(2)" in script
     assert "#${value#http://}" not in script, (
         "The validator must not strip schemes with sequential # substitutions"
     )
+
+
+def test_makefile_start_uses_locked_docs_venv():
+    """`make start` must serve with the same locked MkDocs as `make docs-build`."""
+    makefile = _read(MAKEFILE)
+
+    assert re.search(r"^start: docs-venv\b", makefile, re.MULTILINE), (
+        "The start target must depend on the locked docs venv, not the dev venv"
+    )
+    match = re.search(r"^start:[^\n]*\n((?:\t[^\n]*\n?)+)", makefile, re.MULTILINE)
+    assert match, "Could not locate the start target recipe in the Makefile"
+    recipe = match.group(1)
+
+    assert "$(DOCS_VENV_BIN)/mkdocs serve" in recipe
+    assert "$(VENV_BIN)/mkdocs serve" not in recipe, (
+        "The start target must not serve with the unpinned dev venv"
+    )
+    assert "scripts/validate-site-url.sh" in recipe
 
 
 def test_site_url_validator_accepts_valid_values():
@@ -404,6 +422,68 @@ def test_site_url_validator_rejects_whitespace_and_control_characters(value):
         ["bash", str(SITE_URL_SCRIPT), value],
         capture_output=True,
         text=True,
+        check=False,
+    )
+    assert result.returncode == 2, result.stderr
+    assert result.stdout == ""
+    assert "whitespace or control characters" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        'https://example.com/a"b/',
+        "https://example.com/a&b/",
+        "https://example.com/a<b/",
+        "https://example.com/a>b/",
+    ],
+)
+def test_site_url_validator_rejects_html_significant_characters(value: str):
+    """HTML-significant characters are rejected, not emitted unescaped.
+
+    MkDocs writes the canonical href into a double-quoted attribute and the
+    sitemap as XML text without escaping a double quote or the angle brackets,
+    so accepting them would publish malformed HTML that the deploy assertion
+    would mis-parse (or truncate on the quote). A raw "&" can also start a
+    character reference in the canonical, which MkDocs does not escape.
+    """
+    result = subprocess.run(
+        ["bash", str(SITE_URL_SCRIPT), value],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2, result.stderr
+    assert result.stdout == ""
+    assert "HTML-significant" in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://example.com/a\u00a0b/",  # NO-BREAK SPACE
+        "https://example.com/a\u2003b/",  # EM SPACE
+        "https://example.com/a\u2028b/",  # LINE SEPARATOR
+        "https://example.com/a\u0085b/",  # NEXT LINE (NEL)
+    ],
+)
+@pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
+def test_site_url_validator_rejects_unicode_whitespace_regardless_of_locale(
+    value: str, locale: str
+):
+    """The whitespace rule must not depend on the shell's [[:space:]] class.
+
+    That class is locale-dependent and accepts NBSP under LC_ALL=C, which let
+    the same SITE_URL validate in one environment and be rejected in another.
+    """
+    env = os.environ.copy()
+    env["LC_ALL"] = locale
+    env["LANG"] = locale
+    result = subprocess.run(
+        ["bash", str(SITE_URL_SCRIPT), value],
+        capture_output=True,
+        text=True,
+        env=env,
         check=False,
     )
     assert result.returncode == 2, result.stderr
@@ -580,6 +660,30 @@ def test_makefile_docs_build_rejects_whitespace_before_build(tmp_path: Path):
     )
 
 
+@pytest.mark.parametrize(
+    "site_url",
+    [
+        'https://example.com/a"b/',
+        "https://example.com/a&b/",
+        "https://example.com/a\u00a0b/",
+    ],
+)
+def test_makefile_docs_build_rejects_html_significant_characters_before_build(
+    tmp_path: Path, site_url: str
+):
+    """A quote, ampersand or NBSP must exit 2 through the Makefile before MkDocs starts."""
+    site_dir = tmp_path / "site"
+    result = _run_docs_build(tmp_path, site_url=site_url, site_dir=site_dir)
+    combined = result.stdout + result.stderr
+
+    assert result.returncode == 2, combined
+    assert "HTML-significant" in combined or "whitespace or control characters" in combined
+    assert "Building documentation" not in combined
+    assert not (site_dir / "sitemap.xml").exists(), (
+        "An invalid SITE_URL must not produce build artifacts"
+    )
+
+
 def test_makefile_docs_build_rejects_userinfo_before_build(tmp_path: Path):
     """A userinfo SITE_URL exits 2 through the Makefile before MkDocs starts."""
     site_dir = tmp_path / "site"
@@ -724,6 +828,119 @@ def _workflow_steps(workflow: dict) -> list[dict]:
     for job in workflow["jobs"].values():
         steps.extend(job.get("steps", []))
     return steps
+
+
+def _release_build_job_step() -> dict:
+    """Return the release build job's MkDocs build step."""
+    workflow = yaml.safe_load(_read(RELEASE))
+    job = workflow["jobs"]["build"]
+    return next(step for step in job["steps"] if step.get("name") == "Build MkDocs site (strict)")
+
+
+def _run_release_build_step(
+    tmp_path: Path, site_url: str | None
+) -> subprocess.CompletedProcess[str]:
+    """Run the release build-job step with a stubbed mkdocs.
+
+    The stub records whether SITE_URL reached it and writes a sitemap and a
+    canonical link using that origin, so the step's resolved value can be
+    checked with scripts/assert-build-output.sh.
+    """
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "scripts").symlink_to(REPO_ROOT / "scripts", target_is_directory=True)
+
+    origin_file = tmp_path / "mkdocs-origin.txt"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    mkdocs_stub = bin_dir / "mkdocs"
+    mkdocs_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'if [ "${SITE_URL+x}" = x ]; then\n'
+        '  origin="$SITE_URL"\n'
+        "else\n"
+        '  origin="https://tech-cheat-sheets-and-notes.vercel.app/"\n'
+        "fi\n"
+        'printf "%s" "$origin" > "$MKDOCS_ORIGIN_FILE"\n'
+        "mkdir -p site\n"
+        "printf '<urlset><url><loc>%s</loc></url></urlset>\\n' \"$origin\" > site/sitemap.xml\n"
+        'printf \'<link rel="canonical" href="%s">\\n\' "$origin" > site/index.html\n',
+        encoding="utf-8",
+    )
+    mkdocs_stub.chmod(0o755)
+
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["MKDOCS_ORIGIN_FILE"] = str(origin_file)
+    if site_url is None:
+        env.pop("SITE_URL", None)
+    else:
+        env["SITE_URL"] = site_url
+    return subprocess.run(
+        ["bash", "-c", _release_build_job_step()["run"]],
+        cwd=work,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _assert_build_origin(tmp_path: Path, expected: str) -> subprocess.CompletedProcess[str]:
+    """Run the Build Output assertion against the stubbed release build."""
+    return subprocess.run(
+        [
+            "bash",
+            str(REPO_ROOT / "scripts" / "assert-build-output.sh"),
+            "--expected",
+            expected,
+            "--sitemap",
+            str(tmp_path / "work" / "site" / "sitemap.xml"),
+            "--index",
+            str(tmp_path / "work" / "site" / "index.html"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("site_url", [None, ""])
+def test_release_build_job_step_builds_with_default_when_site_url_is_empty(
+    tmp_path: Path, site_url: str | None
+):
+    """The release build job must build the production origin when SITE_URL is empty/unset."""
+    result = _run_release_build_step(tmp_path, site_url)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "mkdocs-origin.txt").read_text(encoding="utf-8") == PROD_ORIGIN
+    asserted = _assert_build_origin(tmp_path, PROD_ORIGIN)
+    assert asserted.returncode == 0, asserted.stderr
+
+
+def test_release_build_job_step_builds_with_preview_override(tmp_path: Path):
+    """The release build job must forward a valid SITE_URL and build that origin."""
+    result = _run_release_build_step(tmp_path, PREVIEW_ORIGIN)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "mkdocs-origin.txt").read_text(encoding="utf-8") == PREVIEW_ORIGIN
+    asserted = _assert_build_origin(tmp_path, PREVIEW_ORIGIN)
+    assert asserted.returncode == 0, asserted.stderr
+    leaked = _assert_build_origin(tmp_path, PROD_ORIGIN)
+    assert leaked.returncode == 1, "The preview build must not use the production origin"
+
+
+def test_release_build_job_step_rejects_invalid_site_url_before_build(tmp_path: Path):
+    """The release build job must reject an invalid SITE_URL without building."""
+    result = _run_release_build_step(tmp_path, INVALID_PREFIX)
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "must start with http:// or https://" in result.stderr
+    assert not (tmp_path / "mkdocs-origin.txt").exists(), "mkdocs must not be invoked"
+    assert not (tmp_path / "work" / "site" / "sitemap.xml").exists(), (
+        "An invalid SITE_URL must not produce build artifacts"
+    )
 
 
 def test_release_upload_step_is_audit_only():
