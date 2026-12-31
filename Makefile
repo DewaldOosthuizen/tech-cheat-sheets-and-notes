@@ -224,11 +224,12 @@ link-check: ensure-lychee ## Check documentation links using lychee
 
 # SITE_URL overrides the mkdocs.yml production origin for previews and custom
 # domains. `scripts/validate-site-url.sh` is the single implementation of the
-# rule: a non-empty value must start with http:// or https://, an empty or unset
-# value is removed from the environment so MkDocs cannot produce an empty
-# sitemap, and an invalid value exits 2 before MkDocs starts. The valid branch
-# uses a command-prefix assignment (not `export SITE_URL`) so the value reaches
-# only the mkdocs process.
+# rule: a non-empty value must be an absolute http(s) URL with a host and no
+# whitespace or control characters; an empty or unset value is removed from the
+# environment so MkDocs cannot produce an empty sitemap, and an invalid value
+# exits 2 before MkDocs starts. The valid branch uses a command-prefix
+# assignment (not `export SITE_URL`) so the value reaches only the mkdocs
+# process.
 DOCS_VENV     := .venv-docs
 DOCS_VENV_BIN := $(DOCS_VENV)/bin
 SITE_DIR      ?= site

@@ -108,11 +108,13 @@ Override it for previews or custom domains with `SITE_URL`:
 make docs-build SITE_URL="https://preview.example.com/team/"
 ```
 
-A non-empty value must start with `http://` or `https://`; an empty value
+A non-empty value must be an absolute `http://` or `https://` URL with a host
+and must not contain whitespace or control characters; an empty value
 (`make docs-build SITE_URL=`) is treated as unset and builds the default
-production site. An invalid prefix (for example `ftp://example.com`) exits with
-status 2 before MkDocs starts. Always build through `make docs-build`; a direct
-`mkdocs build` with an empty `SITE_URL` in the environment is not guarded.
+production site. An invalid prefix (for example `ftp://example.com`) or a URL
+without a host (`https://`) exits with status 2 before MkDocs starts. Always
+build through `make docs-build`; a direct `mkdocs build` with an empty
+`SITE_URL` in the environment is not guarded.
 
 CI builds the default and a preview override in the PR Gate `docs-build` job and
 asserts the generated `sitemap.xml` and the canonical link in the built

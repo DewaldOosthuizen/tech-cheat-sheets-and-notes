@@ -621,12 +621,14 @@ make docs-build SITE_URL="https://preview.example.com/team/"   # preview/custom 
 make docs-build SITE_URL=                              # empty value == unset
 ```
 
-A non-empty value must start with `http://` or `https://`; an empty value is
-unset and builds the default production site. An invalid prefix (for example
-`ftp://example.com`) exits with status 2 before MkDocs starts and leaves no
-build output. The rule lives in `scripts/validate-site-url.sh`, which
+A non-empty value must be an absolute http(s) URL with a host and must not
+contain whitespace or control characters; an empty value is unset and builds
+the default production site. An invalid prefix (for example
+`ftp://example.com`) or a URL without a host exits with status 2 before MkDocs
+starts and leaves no build output. The rule lives in `scripts/validate-site-url.sh`, which
 `make docs-build` and both release workflow jobs call, so the allowed schemes,
-unset behaviour and exit code cannot drift between them. The recipe deliberately
+host requirement, whitespace rejection, unset behaviour and exit code cannot
+drift between them. The recipe deliberately
 uses a command-prefix assignment (`SITE_URL="$(SITE_URL)" ...`) rather than an
 exported variable, and unsets `SITE_URL` in the fallback branch so an empty
 value cannot reach MkDocs and produce an empty sitemap with no canonical link.

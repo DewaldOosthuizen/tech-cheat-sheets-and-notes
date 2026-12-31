@@ -3,10 +3,10 @@
 `SITE_URL` must be the single overridable input for MkDocs' `site_url`: the
 repository default stays the production origin, `make docs-build` and the
 release jobs validate it through `scripts/validate-site-url.sh` (a non-empty
-value must start with http:// or https://, an empty value is unset, and an
-invalid scheme exits 2 before MkDocs starts), and the recipe forwards a valid
-value as a command-prefix assignment only (there is deliberately no
-`export SITE_URL` statement).
+value must be an absolute http(s) URL with a host and no whitespace or control
+characters, an empty value is unset, and an invalid scheme exits 2 before
+MkDocs starts), and the recipe forwards a valid value as a command-prefix
+assignment only (there is deliberately no `export SITE_URL` statement).
 
 The build-level tests build the real site with `SITE_URL` unset and with the
 production origin set explicitly, then compare URL-bearing output. The unset
@@ -156,7 +156,10 @@ def _fake_docs_venv(tmp_path: Path) -> Path:
     `requirements-docs.txt` when its sentinel is missing. These tests exercise
     the recipe and validator, not the install, so a pre-seeded venv with a
     wrapper around the already-installed MkDocs avoids a network install in the
-    unit suite. The sentinel keeps the Makefile from re-running the install.
+    unit suite. The `.installed` sentinel keeps the Makefile from re-running
+    the install; the build therefore uses the test interpreter's MkDocs rather
+    than the locked toolchain, which is fine for exercising the recipe's
+    SITE_URL handling but not for dependency-version coverage.
     """
     venv = tmp_path / "docs-venv"
     bin_dir = venv / "bin"
@@ -165,6 +168,15 @@ def _fake_docs_venv(tmp_path: Path) -> Path:
     mkdocs.write_text(f'#!/usr/bin/env bash\nexec {sys.executable} -m mkdocs "$@"\n')
     mkdocs.chmod(0o755)
     (bin_dir / "activate").touch()
+
+    # Seed the install-complete sentinel and make it newer than the requirements
+    # file so make treats the install as done and skips the pip install. Without
+    # this every build-running test would pay a network-dependent install.
+    installed = venv / ".installed"
+    installed.touch()
+    requirements = REPO_ROOT / "requirements-docs.txt"
+    newest = max(installed.stat().st_mtime, requirements.stat().st_mtime)
+    os.utime(installed, (newest + 1, newest + 1))
     return venv
 
 
@@ -172,6 +184,10 @@ def _run_docs_build(
     tmp_path: Path, *, site_url: str | None, site_dir: Path
 ) -> subprocess.CompletedProcess[str]:
     """Run the real `make docs-build` recipe against a pre-seeded docs venv."""
+    # Seed the venv and its install-complete sentinel so the recipe does not
+    # pay for a network pip install per test; the wrapper runs the test
+    # interpreter's MkDocs, which is enough to exercise the SITE_URL handling.
+    _fake_docs_venv(tmp_path)
     env = os.environ.copy()
     env.pop("SITE_URL", None)
     command = [
@@ -192,6 +208,34 @@ def _run_docs_build(
         text=True,
         check=False,
     )
+
+
+def _make_n_docs_build(tmp_path: Path, venv: Path) -> subprocess.CompletedProcess[str]:
+    """Dry-run `make docs-build` against a pre-seeded docs venv."""
+    return subprocess.run(
+        [
+            "make",
+            "-n",
+            "-C",
+            str(REPO_ROOT),
+            "docs-build",
+            f"DOCS_VENV={venv}",
+            f"SITE_DIR={tmp_path / 'site'}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_fake_docs_venv_sentinel_skips_dependency_install(tmp_path: Path):
+    """Seeding .installed must skip the locked pip install in the Makefile."""
+    venv = _fake_docs_venv(tmp_path)
+    result = _make_n_docs_build(tmp_path, venv)
+
+    assert result.returncode == 0, result.stderr
+    assert "locked docs dependencies" not in result.stdout
+    assert "pip install" not in result.stdout
 
 
 def test_env_tag_constructor_matches_mkdocs_for_empty_string(monkeypatch):
@@ -289,6 +333,52 @@ def test_site_url_validator_rejects_invalid_prefix():
     assert "SITE_URL must start with http:// or https://" in result.stderr
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://example.com/ ",
+        "https://example.com/team/ ",
+        " https://example.com",
+        "https://example.com\t",
+        "https://example.com\n",
+    ],
+)
+def test_site_url_validator_rejects_whitespace_and_control_characters(value):
+    """Whitespace/control characters are rejected before the scheme is accepted."""
+    result = subprocess.run(
+        ["bash", str(SITE_URL_SCRIPT), value],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2, result.stderr
+    assert result.stdout == ""
+    assert "whitespace or control characters" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://",
+        "http://",
+        "https:///path",
+        "https://?q=1",
+        "https://#fragment",
+    ],
+)
+def test_site_url_validator_rejects_missing_host(value):
+    """A scheme with an empty authority is not a valid URL."""
+    result = subprocess.run(
+        ["bash", str(SITE_URL_SCRIPT), value],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2, result.stderr
+    assert result.stdout == ""
+    assert "must include a host" in result.stderr
+
+
 def test_site_url_validator_reads_environment_without_argument():
     env = os.environ.copy()
     env["SITE_URL"] = INVALID_PREFIX
@@ -322,6 +412,20 @@ def test_makefile_docs_build_rejects_invalid_prefix_before_build(tmp_path: Path)
 
     assert result.returncode == 2, combined
     assert "SITE_URL must start with http:// or https://" in combined
+    assert "Building documentation" not in combined
+    assert not (site_dir / "sitemap.xml").exists(), (
+        "An invalid SITE_URL must not produce build artifacts"
+    )
+
+
+def test_makefile_docs_build_rejects_whitespace_before_build(tmp_path: Path):
+    """A trailing space exits 2 before MkDocs starts, matching the validator."""
+    site_dir = tmp_path / "site"
+    result = _run_docs_build(tmp_path, site_url="https://example.com/ ", site_dir=site_dir)
+    combined = result.stdout + result.stderr
+
+    assert result.returncode == 2, combined
+    assert "whitespace or control characters" in combined
     assert "Building documentation" not in combined
     assert not (site_dir / "sitemap.xml").exists(), (
         "An invalid SITE_URL must not produce build artifacts"

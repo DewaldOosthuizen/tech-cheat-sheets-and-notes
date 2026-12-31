@@ -179,6 +179,76 @@ def test_assert_build_output_accepts_expected_origin_without_trailing_slash(
     assert result.returncode == 0, result.stderr
 
 
+def test_assert_build_output_accepts_use_directory_urls_false(tmp_path: Path):
+    """A build with use_directory_urls: false uses /index.html URLs, not a bare root."""
+    index, sitemap = _write_build(
+        tmp_path,
+        canonical="https://preview.example.com/team/index.html",
+        locs=[
+            "https://preview.example.com/team/index.html",
+            "https://preview.example.com/team/other.html",
+        ],
+    )
+
+    result = _run(
+        ASSERT,
+        "--expected",
+        PREVIEW_ORIGIN,
+        "--sitemap",
+        str(sitemap),
+        "--index",
+        str(index),
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_assert_build_output_rejects_canonical_outside_expected_path(tmp_path: Path):
+    """A same-host canonical outside the expected path prefix is rejected."""
+    index, sitemap = _write_build(
+        tmp_path,
+        canonical="https://preview.example.com/other/index.html",
+        locs=["https://preview.example.com/other/index.html"],
+    )
+
+    result = _run(
+        ASSERT,
+        "--expected",
+        PREVIEW_ORIGIN,
+        "--sitemap",
+        str(sitemap),
+        "--index",
+        str(index),
+    )
+
+    assert result.returncode == 1
+    assert "is not under expected origin" in result.stderr
+    assert "https://preview.example.com/other/index.html" in result.stderr
+
+
+def test_assert_build_output_rejects_sitemap_loc_outside_expected_path(tmp_path: Path):
+    """A sitemap entry on the same host but outside the expected path is rejected."""
+    index, sitemap = _write_build(
+        tmp_path,
+        canonical=PREVIEW_ORIGIN,
+        locs=[PREVIEW_ORIGIN, "https://preview.example.com/other/index.html"],
+    )
+
+    result = _run(
+        ASSERT,
+        "--expected",
+        PREVIEW_ORIGIN,
+        "--sitemap",
+        str(sitemap),
+        "--index",
+        str(index),
+    )
+
+    assert result.returncode == 1
+    assert "outside the expected origin" in result.stderr
+    assert "https://preview.example.com/other/index.html" in result.stderr
+
+
 def test_assert_build_output_rejects_wrong_origin(tmp_path: Path):
     index, sitemap = _write_build(tmp_path, canonical=PROD_ORIGIN, locs=[PROD_ORIGIN])
 
@@ -193,7 +263,7 @@ def test_assert_build_output_rejects_wrong_origin(tmp_path: Path):
     )
 
     assert result.returncode == 1
-    assert "Built canonical origin" in result.stderr
+    assert "is not under expected origin" in result.stderr
     assert PREVIEW_ORIGIN in result.stderr
 
 
@@ -433,11 +503,8 @@ def test_deploy_workflow_fails_when_build_ignores_resolved_origin(tmp_path: Path
         assert_step["run"], work, {**env, "EXPECTED_ORIGIN": expected}, tmp_path / "assert-output"
     )
     assert asserted.returncode == 1
-    assert (
-        "Built canonical origin is https://tech-cheat-sheets-and-notes.vercel.app/"
-        in asserted.stderr
-    )
-    assert f"expected {PREVIEW_ORIGIN}" in asserted.stderr
+    assert "Built canonical URL https://tech-cheat-sheets-and-notes.vercel.app/" in asserted.stderr
+    assert f"expected origin {PREVIEW_ORIGIN}" in asserted.stderr
 
 
 def test_deploy_workflow_fails_before_build_on_invalid_vercel_env(tmp_path: Path):

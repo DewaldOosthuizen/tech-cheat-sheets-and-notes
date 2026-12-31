@@ -24,14 +24,10 @@ env_file="${2:-}"
 
 validate_origin() {
   local value="$1"
-  # A literal whitespace character in a URL is invalid, and rejecting it also
-  # keeps the value safe to pass through $GITHUB_OUTPUT / $GITHUB_ENV.
-  case "$value" in
-    *[[:space:]]*)
-      echo "::error::SITE_URL must not contain whitespace: $value" >&2
-      return 2
-      ;;
-  esac
+  # Delegates to scripts/validate-site-url.sh, so the scheme, host and
+  # whitespace/control rules live in one implementation and cannot drift. A
+  # non-http(s) scheme or a whitespace/control character exits 2 before
+  # `vercel build` runs.
   "$VALIDATOR" "$value"
 }
 
