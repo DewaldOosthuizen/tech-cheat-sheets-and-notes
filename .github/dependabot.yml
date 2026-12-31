@@ -25,6 +25,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    target-branch: main
     groups:
       uv-dependencies:
         patterns:
@@ -33,17 +34,3 @@ updates:
       - DewaldOosthuizen
     labels:
       - dependencies
-  - package-ecosystem: pip
-    directory: /
-    schedule:
-      interval: weekly
-    target-branch: main
-    groups:
-      dev-dependencies:
-        patterns:
-          - "*"
-    assignees:
-      - DewaldOosthuizen
-    labels:
-      - dependencies
-      - python

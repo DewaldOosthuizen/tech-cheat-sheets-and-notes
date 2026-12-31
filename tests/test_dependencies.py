@@ -1085,3 +1085,39 @@ class TestPRGateDocsBuild:
             r'needs\.docs-build\.result\s*}}\s*"\s*!=\s*"\s*success',
             summary_block,
         ), "pr-gate-summary must fail unless docs-build succeeds"
+
+
+DEPENDABOT_YML = REPO_ROOT / ".github" / "dependabot.yml"
+DOCS_DEPS_SYNC_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "docs-deps-sync.yml"
+
+
+class TestDependabotPythonOwnership:
+    """Python deps must have exactly one owner and a regeneration path."""
+
+    def _updates(self) -> list[dict]:
+        return yaml.safe_load(DEPENDABOT_YML.read_text())["updates"]
+
+    def test_uv_is_the_only_python_ecosystem(self):
+        ecosystems = [update["package-ecosystem"] for update in self._updates()]
+        assert ecosystems.count("uv") == 1
+        assert "pip" not in ecosystems, (
+            "pip and uv must not both manage Python dependencies: requirements-docs.txt "
+            "is generated from uv.lock, so a pip entry can bump it without the lockfile "
+            "and the Docs Deps Check fails"
+        )
+
+    def test_uv_entry_targets_main_and_is_grouped(self):
+        uv = next(update for update in self._updates() if update["package-ecosystem"] == "uv")
+        assert uv["target-branch"] == "main"
+        assert "uv-dependencies" in uv["groups"]
+
+    def test_docs_deps_sync_workflow_regenerates_and_opens_pr(self):
+        content = DOCS_DEPS_SYNC_WORKFLOW.read_text()
+        assert "make update-docs-reqs" in content, (
+            "the sync workflow must regenerate requirements-docs.txt from uv.lock"
+        )
+        assert "requirements-docs.txt" in content
+        assert "gh pr create" in content, (
+            "the sync workflow must open a PR instead of committing to main"
+        )
+        assert "contents: write" in content
