@@ -10,11 +10,14 @@
 # Prints the value MkDocs should receive — empty when SITE_URL is unset or
 # empty — and exits 0. A non-empty value must be an absolute http(s) URL with
 # a host and a port in range 0-65535 and must not contain whitespace, control
-# characters, backslashes, a query string or a fragment. Those are rejected
-# because MkDocs canonicalizes and sitemap-encodes them inconsistently: a
-# query or fragment on site_url produces a root <loc> that does not match its
-# children, and browsers normalize a backslash to "/" so the emitted origin
-# would differ from the one the operator typed. A reason is printed to stderr
+# characters, backslashes, a query string, a fragment or userinfo (credentials
+# such as "https://user:pass@example.com/"). Each is rejected because MkDocs
+# canonicalizes and sitemap-encodes such input inconsistently: a query or
+# fragment on site_url produces a root <loc> that does not match its children,
+# a backslash is normalized by browsers to "/" so the emitted origin would
+# differ from the one the operator typed, and userinfo is easy to miss in logs
+# or in the value that lands in sitemap.xml and the canonical link, leaking
+# credentials into a public artifact. A reason is printed to stderr
 # and the exit status is 2, so the caller can abort before MkDocs starts. The
 # caller assigns the output and passes it as a command-prefix assignment (or
 # unsets it) so the value reaches only the build process.
@@ -28,7 +31,8 @@
 # This is the single implementation of the rule: the Makefile docs-build target
 # and both release workflow jobs call it, so the allowed schemes, the host and
 # port-range requirement, the whitespace/control/query/fragment/backslash
-# rejection, the unset behaviour and the exit code cannot drift between them.
+# rejection, the userinfo rejection, the unset behaviour and the exit code
+# cannot drift between them.
 set -euo pipefail
 
 if [ "$#" -gt 0 ]; then
@@ -83,6 +87,13 @@ if "\\" in value:
 
 if not parts.netloc:
     fail("must include a host after http:// or https://")
+
+# Userinfo (a "user:pass@" authority, or an ambiguous "***@evil.com" form) is
+# not a valid site base: MkDocs would publish the credentials verbatim into
+# sitemap.xml and the canonical link, where they leak into a public artifact.
+# Reject it before the host/port check so the authority is unambiguous.
+if "@" in parts.netloc:
+    fail("must not include userinfo or credentials in the authority")
 
 # A query or fragment makes MkDocs emit a root <loc> that only carries them,
 # while child URLs do not, so the sitemap mixes origins/paths and the build

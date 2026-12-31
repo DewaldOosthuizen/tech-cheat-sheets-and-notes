@@ -487,6 +487,45 @@ def test_site_url_validator_rejects_missing_host(value):
     assert "must include a host" in result.stderr
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://user:pass@example.com/",
+        "https://***@evil.com/",
+        "https://user@example.com/",
+    ],
+)
+def test_site_url_validator_rejects_userinfo_in_authority(value: str):
+    """Credentials in the authority are ambiguous and must not reach MkDocs.
+
+    Without this rejection the validator strips userinfo only to parse the port
+    and would still emit a URL containing it, so MkDocs would publish the
+    credentials in sitemap.xml and the canonical link.
+    """
+    result = subprocess.run(
+        ["bash", str(SITE_URL_SCRIPT), value],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2, result.stderr
+    assert result.stdout == "", "A rejected SITE_URL must not be printed"
+    assert "userinfo" in result.stderr, result.stderr
+    assert "SITE_URL" in result.stderr
+
+
+def test_site_url_validator_accepts_at_sign_in_path():
+    """An '@' in the path is data, not authority userinfo, so it stays valid."""
+    result = subprocess.run(
+        ["bash", str(SITE_URL_SCRIPT), "https://example.com/@user/"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "https://example.com/@user/"
+
+
 def test_site_url_validator_reads_environment_without_argument():
     env = os.environ.copy()
     env["SITE_URL"] = INVALID_PREFIX
@@ -537,6 +576,24 @@ def test_makefile_docs_build_rejects_whitespace_before_build(tmp_path: Path):
     assert "Building documentation" not in combined
     assert not (site_dir / "sitemap.xml").exists(), (
         "An invalid SITE_URL must not produce build artifacts"
+    )
+
+
+def test_makefile_docs_build_rejects_userinfo_before_build(tmp_path: Path):
+    """A userinfo SITE_URL exits 2 through the Makefile before MkDocs starts."""
+    site_dir = tmp_path / "site"
+    result = _run_docs_build(
+        tmp_path,
+        site_url="https://user:pass@example.com/",
+        site_dir=site_dir,
+    )
+    combined = result.stdout + result.stderr
+
+    assert result.returncode == 2, combined
+    assert "userinfo" in combined
+    assert "Building documentation" not in combined
+    assert not (site_dir / "sitemap.xml").exists(), (
+        "A userinfo SITE_URL must not produce build artifacts"
     )
 
 
@@ -808,6 +865,15 @@ def test_vercel_build_command_rejects_invalid_prefix(tmp_path: Path):
 
     assert result.returncode == 2, result.stdout + result.stderr
     assert "SITE_URL must start with http:// or https://" in result.stderr
+    assert not (tmp_path / "mkdocs-env.txt").exists(), "An invalid SITE_URL must not reach mkdocs"
+
+
+def test_vercel_build_command_rejects_userinfo(tmp_path: Path):
+    """The shipped build command rejects credentials before MkDocs sees them."""
+    result = _run_vercel_build_command(tmp_path, site_url="https://user:pass@example.com/")
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "userinfo" in result.stdout + result.stderr
     assert not (tmp_path / "mkdocs-env.txt").exists(), "An invalid SITE_URL must not reach mkdocs"
 
 
