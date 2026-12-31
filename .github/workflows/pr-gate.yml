@@ -73,10 +73,15 @@ jobs:
         # The action is pinned by commit SHA, but its trailing comment can
         # drift from the actual bundle. Fetch the action at the pinned SHA and
         # check the bundled package version against package.json so the bundle
-        # - not the comment - is the source of truth.
+        # - not the comment - is the source of truth. The SHA lookup is anchored
+        # to the action's uses: line, so a commented-out or documented older SHA
+        # earlier in the file cannot win.
         run: |
           set -euo pipefail
-          ACTION_SHA="$(grep -oE 'DavidAnson/markdownlint-cli2-action@[0-9a-f]{40}' .github/workflows/pr-gate.yml | head -1 | cut -d@ -f2)"
+          ACTION_SHA="$(
+            grep -m1 -oE '^[[:space:]]*uses:[[:space:]]*DavidAnson/markdownlint-cli2-action@[0-9a-f]{40}' .github/workflows/pr-gate.yml \
+              | grep -oE '[0-9a-f]{40}' || true
+          )"
           PINNED_VERSION="$(node -p "require('./package.json').devDependencies['markdownlint-cli2']")"
           if [ -z "$ACTION_SHA" ]; then
             echo "::error::Could not determine the pinned markdownlint-cli2-action SHA"
