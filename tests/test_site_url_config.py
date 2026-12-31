@@ -28,6 +28,7 @@ Build Output before `vercel deploy`.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -440,9 +441,95 @@ def test_vercel_build_command_unchanged_without_duplicate_default():
 
 def json_build_command(vercel_json: str) -> str:
     """Extract the buildCommand string from vercel.json without external deps."""
-    match = re.search(r'"buildCommand"\s*:\s*"([^"]*)"', vercel_json)
-    assert match, "vercel.json has no buildCommand"
-    return match.group(1)
+    return json.loads(vercel_json)["buildCommand"]
+
+
+def _vercel_build_command() -> str:
+    """Return the vercel.json buildCommand string."""
+    return json_build_command(_read(VERCEL_JSON))
+
+
+def _run_vercel_build_command(
+    tmp_path: Path, *, site_url: str | None
+) -> subprocess.CompletedProcess[str]:
+    """Run the shipped Vercel build command with stubbed python/mkdocs.
+
+    The stubs record what SITE_URL MkDocs actually received and let the test
+    exercise the exact buildCommand without installing dependencies or
+    building the full site.
+    """
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    env_file = tmp_path / "mkdocs-env.txt"
+
+    python_stub = bin_dir / "python"
+    python_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = "-m" ] && [ "$2" = "pip" ]; then exit 0; fi\n'
+        'exec "$REAL_PYTHON" "$@"\n',
+        encoding="utf-8",
+    )
+    python_stub.chmod(0o755)
+
+    mkdocs_stub = bin_dir / "mkdocs"
+    mkdocs_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "${SITE_URL+x}" = x ] && [ -z "$SITE_URL" ]; then\n'
+        '  echo "empty SITE_URL reached mkdocs" >&2\n'
+        "  exit 1\n"
+        "fi\n"
+        'if [ "${SITE_URL+x}" = x ]; then\n'
+        '  printf "SET:%s" "$SITE_URL" > "$MKDOCS_ENV_FILE"\n'
+        "else\n"
+        '  printf "UNSET" > "$MKDOCS_ENV_FILE"\n'
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    mkdocs_stub.chmod(0o755)
+
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["REAL_PYTHON"] = sys.executable
+    env["MKDOCS_ENV_FILE"] = str(env_file)
+    if site_url is None:
+        env.pop("SITE_URL", None)
+    else:
+        env["SITE_URL"] = site_url
+    return subprocess.run(
+        ["bash", "-c", _vercel_build_command()],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_vercel_build_command_empty_site_url_is_unset_before_mkdocs(tmp_path: Path):
+    """The shipped build command must not hand an empty SITE_URL to MkDocs."""
+    result = _run_vercel_build_command(tmp_path, site_url="")
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "mkdocs-env.txt").read_text(encoding="utf-8") == "UNSET"
+    assert "empty SITE_URL reached mkdocs" not in result.stderr
+
+
+def test_vercel_build_command_valid_override_passes_through(tmp_path: Path):
+    """The shipped build command forwards a valid override unchanged."""
+    result = _run_vercel_build_command(tmp_path, site_url=PREVIEW_ORIGIN)
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "mkdocs-env.txt").read_text(encoding="utf-8") == (f"SET:{PREVIEW_ORIGIN}")
+
+
+def test_vercel_build_command_rejects_invalid_prefix(tmp_path: Path):
+    """The shipped build command exits 2 before MkDocs for an invalid scheme."""
+    result = _run_vercel_build_command(tmp_path, site_url=INVALID_PREFIX)
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "SITE_URL must start with http:// or https://" in result.stderr
+    assert not (tmp_path / "mkdocs-env.txt").exists(), "An invalid SITE_URL must not reach mkdocs"
 
 
 def test_default_build_matches_explicit_production_build(tmp_path: Path):

@@ -290,7 +290,7 @@ update-docs-reqs: ensure-uv ## Regenerate requirements-docs.txt from uv.lock
 		echo "# \`make update-docs-reqs\` to regenerate this file." >> requirements-docs.txt.tmp && \
 		echo "#" >> requirements-docs.txt.tmp && \
 		echo "# All three build environments consume this file:" >> requirements-docs.txt.tmp && \
-		echo "#   - Local:   \`make venv\` installs the full \`[dev]\` extra (includes docs deps)" >> requirements-docs.txt.tmp && \
+		echo "#   - Local docs: \`make docs-venv\` installs this file into \`.venv-docs\`; \`make venv\` is tests/lint only" >> requirements-docs.txt.tmp && \
 		echo "#   - CI:      \`pip install -r requirements-docs.txt\` in the docs-build job" >> requirements-docs.txt.tmp && \
 		echo "#   - Vercel:  \`python -m pip install -r requirements-docs.txt\` in vercel.json" >> requirements-docs.txt.tmp && \
 		echo "#" >> requirements-docs.txt.tmp && \
