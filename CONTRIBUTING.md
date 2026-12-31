@@ -621,21 +621,28 @@ make docs-build SITE_URL="https://preview.example.com/team/"   # preview/custom 
 make docs-build SITE_URL=                              # empty value == unset
 ```
 
-A non-empty value must be an absolute http(s) URL with a host and must not
-contain whitespace or control characters; an empty value is unset and builds
-the default production site. An invalid prefix (for example
-`ftp://example.com`) or a URL without a host exits with status 2 before MkDocs
-starts and leaves no build output. The rule lives in `scripts/validate-site-url.sh`, which
+A non-empty value must be an absolute `http://` or `https://` URL with a host
+and a port in the range 0-65535. It must not contain whitespace or control
+characters, a backslash, a query string, a fragment, or userinfo (credentials
+such as `https://user:pass@example.com/`); each of those makes MkDocs emit a
+canonical or sitemap entry whose origin differs from the value you typed, or
+publishes credentials into a public artifact. An empty value is unset and
+builds the default production site. Any other invalid value — for example
+`ftp://example.com` or `https://` — exits with status 2 before MkDocs starts;
+it does not write new build output, but a stale `site/` from an earlier build
+is left untouched. The rule lives in `scripts/validate-site-url.sh`, which
 `make docs-build` and both release workflow jobs call, so the allowed schemes,
-host requirement, whitespace rejection, unset behaviour and exit code cannot
-drift between them. The recipe captures the command-line value in
-`SITE_URL_RAW` with `$(value)` so make does not expand `$` or `$(shell ...)`
-in it, passes the validated value as a command-prefix assignment (not an
-exported `SITE_URL`), and unsets `SITE_URL` in the fallback branch so an empty
-value cannot reach MkDocs and produce an empty sitemap with no canonical link.
-Docs builds use `.venv-docs` with the locked `requirements-docs.txt`, matching
-CI and Vercel; `make venv` remains the dev environment for tests and lint. A
-direct `mkdocs build` with an empty `SITE_URL` in the environment is not guarded.
+host, port-range, whitespace, control, backslash, query, fragment and userinfo
+rejections, the unset behaviour and the exit code cannot drift between them.
+
+The recipe captures the command-line value in `SITE_URL_RAW` with `$(value)` so
+make does not expand `$` or `$(shell ...)` in it, passes the validated value as
+a command-prefix assignment (not an exported `SITE_URL`), and unsets
+`SITE_URL` in the fallback branch so an empty value cannot reach MkDocs and
+produce an empty sitemap with no canonical link. Docs builds use `.venv-docs`
+with the locked `requirements-docs.txt`, matching CI and Vercel; `make venv`
+remains the dev environment for tests and lint. A direct `mkdocs build` with
+an empty `SITE_URL` in the environment is not guarded.
 
 The PR Gate `docs-build` job asserts the default build, a preview override, the
 empty fallback, and the invalid-prefix exit-2 guard against the generated

@@ -109,11 +109,17 @@ make docs-build SITE_URL="https://preview.example.com/team/"
 ```
 
 A non-empty value must be an absolute `http://` or `https://` URL with a host
-and must not contain whitespace or control characters; an empty value
+and a port in the range 0-65535. It must not contain whitespace or control
+characters, a backslash, a query string, a fragment, or userinfo (credentials
+such as `https://user:pass@example.com/`): each of those makes MkDocs emit a
+canonical or sitemap entry whose origin differs from the value you typed, or
+publishes credentials into a public artifact. An empty value
 (`make docs-build SITE_URL=`) is treated as unset and builds the default
-production site. An invalid prefix (for example `ftp://example.com`) or a URL
-without a host (`https://`) exits with status 2 before MkDocs starts. Always
-build through `make docs-build`; a direct `mkdocs build` with an empty
+production site. Any other invalid value — for example `ftp://example.com` or
+`https://` — exits with status 2 before MkDocs starts. The full rule lives in
+`scripts/validate-site-url.sh`, which `make docs-build` and both release
+workflow jobs call; read that script rather than relying on this summary.
+Always build through `make docs-build`; a direct `mkdocs build` with an empty
 `SITE_URL` in the environment is not guarded.
 
 CI builds the default and a preview override in the PR Gate `docs-build` job and

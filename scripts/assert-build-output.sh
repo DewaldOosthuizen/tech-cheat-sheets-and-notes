@@ -143,14 +143,19 @@ url_under_origin() {
   esac
 }
 
-# The shared validator enforces the scheme, host and whitespace/control rules.
-# Keep this as the only implementation of those rules: duplicate checks here
-# and in resolve-deploy-origin.sh would drift again.
+# The shared validator enforces the scheme, host and whitespace/control rules
+# and prints the value MkDocs should receive with the scheme normalized to
+# lowercase. Keep this as the only implementation of those rules: duplicate
+# checks here and in resolve-deploy-origin.sh would drift again. Assign the
+# validator output back to expected so the built URLs are compared against the
+# same value MkDocs used, not the caller's original spelling (an uppercase
+# scheme would otherwise never match the lowercase scheme MkDocs emits).
 if ! validation="$("$VALIDATOR" "$expected" 2>&1)"; then
   echo "::error::Expected origin is not a valid http(s) URL: $expected" >&2
   printf '%s\n' "$validation" >&2
   exit 2
 fi
+expected="$validation"
 expected="$(normalize_origin "$expected")"
 
 for file in "$sitemap" "$index"; do

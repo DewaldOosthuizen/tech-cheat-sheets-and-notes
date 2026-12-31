@@ -179,6 +179,32 @@ def test_assert_build_output_accepts_expected_origin_without_trailing_slash(
     assert result.returncode == 0, result.stderr
 
 
+def test_assert_build_output_accepts_uppercase_expected_scheme(tmp_path: Path):
+    """The assertor compares against the validator's normalized origin.
+
+    MkDocs lowercases the scheme of site_url, so an expected origin typed with
+    an uppercase scheme must still match a build that used that same value.
+    """
+    index, sitemap = _write_build(
+        tmp_path,
+        canonical="https://Example.com/Team/",
+        locs=["https://Example.com/Team/", "https://Example.com/Team/team/"],
+    )
+
+    result = _run(
+        ASSERT,
+        "--expected",
+        "HTTPS://Example.com/Team/",
+        "--sitemap",
+        str(sitemap),
+        "--index",
+        str(index),
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "https://Example.com/Team/" in result.stdout
+
+
 def test_assert_build_output_accepts_use_directory_urls_false(tmp_path: Path):
     """A build with use_directory_urls: false uses /index.html URLs, not a bare root."""
     index, sitemap = _write_build(
