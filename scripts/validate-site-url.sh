@@ -9,18 +9,19 @@
 #
 # Prints the value MkDocs should receive — empty when SITE_URL is unset or
 # empty — and exits 0. A non-empty value must be an absolute http(s) URL with
-# a host and a port in range 0-65535 and must not contain whitespace, control
-# characters, backslashes, a query string, a fragment or userinfo (credentials
-# such as "https://user:pass@example.com/"). Each is rejected because MkDocs
-# canonicalizes and sitemap-encodes such input inconsistently: a query or
-# fragment on site_url produces a root <loc> that does not match its children,
-# a backslash is normalized by browsers to "/" so the emitted origin would
-# differ from the one the operator typed, and userinfo is easy to miss in logs
-# or in the value that lands in sitemap.xml and the canonical link, leaking
-# credentials into a public artifact. A reason is printed to stderr
-# and the exit status is 2, so the caller can abort before MkDocs starts. The
-# caller assigns the output and passes it as a command-prefix assignment (or
-# unsets it) so the value reaches only the build process.
+# a host and, if present, a port in range 0-65535. It must not contain
+# whitespace, control characters, backslashes, a query string, a fragment or
+# userinfo (credentials such as "https://user:pass@example.com/"). Each is
+# rejected because MkDocs canonicalizes and sitemap-encodes such input
+# inconsistently: a query or fragment on site_url produces a root <loc> that
+# does not match its children, a backslash is normalized by browsers to "/" so
+# the emitted origin would differ from the one the operator typed, and userinfo
+# is easy to miss in logs or in the value that lands in sitemap.xml and the
+# canonical link, leaking credentials into a public artifact. A reason is
+# printed to stderr and the exit status is 2, so the caller can abort before
+# MkDocs starts. The caller assigns the output and passes it as a
+# command-prefix assignment (or unsets it) so the value reaches only the build
+# process.
 #
 # The value is parsed with urllib.parse rather than by stripping a scheme
 # string: the scheme must be http or https case-insensitively and exactly
@@ -29,10 +30,10 @@
 # second scheme such as http://https://example.com as the host example.com.
 #
 # This is the single implementation of the rule: the Makefile docs-build target
-# and both release workflow jobs call it, so the allowed schemes, the host and
-# port-range requirement, the whitespace/control/query/fragment/backslash
-# rejection, the userinfo rejection, the unset behaviour and the exit code
-# cannot drift between them.
+# and both release workflow jobs call it, so the allowed schemes, the host
+# requirement, the optional port range, the whitespace/control/query/fragment/
+# backslash rejection, the userinfo rejection, the unset behaviour and the exit
+# code cannot drift between them.
 set -euo pipefail
 
 if [ "$#" -gt 0 ]; then
@@ -108,19 +109,19 @@ hostport = parts.netloc.rpartition("@")[2]
 if hostport.startswith("["):
     end = hostport.find("]")
     if end == -1:
-        fail("must include a valid host and port after http:// or https://")
+        fail("must include a valid host after http:// or https://")
     remainder = hostport[end + 1 :]
     if remainder and (not remainder.startswith(":") or not valid_port(remainder[1:])):
         fail(
-            "must include a valid host and port after http:// or https:// "
-            "(port must be between 0 and 65535)"
+            "must include a valid host after http:// or https:// "
+            "(port, when present, must be between 0 and 65535)"
         )
 elif ":" in hostport:
     host, _, port = hostport.rpartition(":")
     if not host or ":" in host or not valid_port(port):
         fail(
-            "must include a valid host and port after http:// or https:// "
-            "(port must be between 0 and 65535)"
+            "must include a valid host after http:// or https:// "
+            "(port, when present, must be between 0 and 65535)"
         )
 
 # Normalize the scheme to lowercase. MkDocs canonicalizes it, but the deploy

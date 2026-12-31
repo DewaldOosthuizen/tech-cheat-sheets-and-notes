@@ -618,11 +618,13 @@ Build through `make docs-build` so the recipe handles the variable:
 ```bash
 make docs-build                                        # default production origin
 make docs-build SITE_URL="https://preview.example.com/team/"   # preview/custom domain
+make docs-build SITE_URL="https://example.com"                  # no port is valid
 make docs-build SITE_URL=                              # empty value == unset
 ```
 
 A non-empty value must be an absolute `http://` or `https://` URL with a host
-and a port in the range 0-65535. It must not contain whitespace or control
+and, if present, a port in the range 0-65535. A URL without a port such as
+`https://example.com` is valid. It must not contain whitespace or control
 characters, a backslash, a query string, a fragment, or userinfo (credentials
 such as `https://user:pass@example.com/`); each of those makes MkDocs emit a
 canonical or sitemap entry whose origin differs from the value you typed, or
@@ -632,8 +634,9 @@ builds the default production site. Any other invalid value — for example
 it does not write new build output, but a stale `site/` from an earlier build
 is left untouched. The rule lives in `scripts/validate-site-url.sh`, which
 `make docs-build` and both release workflow jobs call, so the allowed schemes,
-host, port-range, whitespace, control, backslash, query, fragment and userinfo
-rejections, the unset behaviour and the exit code cannot drift between them.
+host, optional port range, whitespace, control, backslash, query, fragment and
+userinfo rejections, the unset behaviour and the exit code cannot drift
+between them.
 
 The recipe captures the command-line value in `SITE_URL_RAW` with `$(value)` so
 make does not expand `$` or `$(shell ...)` in it, passes the validated value as

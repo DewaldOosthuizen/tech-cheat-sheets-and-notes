@@ -3,10 +3,10 @@
 `SITE_URL` must be the single overridable input for MkDocs' `site_url`: the
 repository default stays the production origin, `make docs-build` and the
 release jobs validate it through `scripts/validate-site-url.sh` (a non-empty
-value must be an absolute http(s) URL with a host and a port in range
-0-65535, with no whitespace, control characters, backslash, query string or
-fragment; an empty value is unset, and an invalid scheme exits 2 before
-MkDocs starts), and the recipe captures the command-line value in
+value must be an absolute http(s) URL with a host and, if present, a port in
+the range 0-65535, with no whitespace, control characters, backslash, query
+string or fragment; an empty value is unset, and an invalid scheme exits 2
+before MkDocs starts), and the recipe captures the command-line value in
 `SITE_URL_RAW` with `$(value)` so make does not expand it as make syntax, then
 passes the validated value as a command-prefix assignment only (there is
 deliberately no `export SITE_URL` statement).
@@ -316,8 +316,9 @@ def test_makefile_docs_build_delegates_validation_to_shared_script():
 
 
 def test_site_url_validator_accepts_valid_values():
+    """Valid URLs include one without a port; a present port is range-checked."""
     for value in (
-        "https://example.com",
+        "https://example.com",  # no port is valid
         "http://localhost:8000/",
         "https://example.com:65535/a/b/",
         "https://example.com/a/b/",
@@ -384,7 +385,7 @@ def test_site_url_validator_rejects_second_scheme_in_authority(value):
     )
     assert result.returncode == 2, result.stderr
     assert result.stdout == ""
-    assert "valid host and port" in result.stderr
+    assert "valid host after http:// or https://" in result.stderr
 
 
 @pytest.mark.parametrize(

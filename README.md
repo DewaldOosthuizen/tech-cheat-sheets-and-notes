@@ -109,7 +109,9 @@ make docs-build SITE_URL="https://preview.example.com/team/"
 ```
 
 A non-empty value must be an absolute `http://` or `https://` URL with a host
-and a port in the range 0-65535. It must not contain whitespace or control
+and, if present, a port in the range 0-65535. A URL without a port such as
+`https://example.com` is valid, and so is one with a port such as
+`https://example.com:8443/`. It must not contain whitespace or control
 characters, a backslash, a query string, a fragment, or userinfo (credentials
 such as `https://user:pass@example.com/`): each of those makes MkDocs emit a
 canonical or sitemap entry whose origin differs from the value you typed, or

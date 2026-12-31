@@ -28,15 +28,26 @@ if [ ! -f "$dir/bin/pip" ]; then
   cat > "$dir/bin/pip" <<'PIP'
 #!/usr/bin/env bash
 count_file="$(dirname "$0")/.pip-count"
+calls_file="$(dirname "$0")/.pip-calls"
+printf '%s\n' "$*" >> "$calls_file"
 count=0
 if [ -f "$count_file" ]; then
   count="$(cat "$count_file")"
 fi
-count=$((count + 1))
-printf '%s' "$count" > "$count_file"
-if [ "$count" -le 1 ]; then
-  echo "simulated pip install failure" >&2
-  exit 1
+# `pip install --upgrade pip` is a prerequisite of every make invocation and
+# must not be the simulated failure, so it exits without being counted.
+if [ "$1" = "install" ] && [ "$2" = "--upgrade" ] && [ "$3" = "pip" ]; then
+  exit 0
+fi
+# The requirements install is the step under test: fail only on the first one
+# so the retry exercises the real recovery path.
+if [ "$1" = "install" ] && [ "$2" = "-r" ] && [ "$3" = "requirements-docs.txt" ]; then
+  count=$((count + 1))
+  printf '%s' "$count" > "$count_file"
+  if [ "$count" -eq 1 ]; then
+    echo "simulated pip install failure" >&2
+    exit 1
+  fi
 fi
 exit 0
 PIP
@@ -112,6 +123,13 @@ def test_docs_venv_retries_after_failed_pip_install(tmp_path: Path):
     combined = first.stdout + first.stderr
     assert first.returncode != 0, combined
     assert "simulated pip install failure" in combined
+    assert (docs_venv / "bin" / ".pip-calls").read_text(encoding="utf-8").splitlines()[:2] == [
+        "install --upgrade pip --quiet",
+        "install -r requirements-docs.txt --quiet",
+    ], (
+        "The simulated failure must be the requirements install, after the "
+        "upgrade-pip prerequisite, not the prerequisite itself"
+    )
     assert not (docs_venv / ".installed").exists(), (
         "A failed pip install must not create the install-complete sentinel"
     )
