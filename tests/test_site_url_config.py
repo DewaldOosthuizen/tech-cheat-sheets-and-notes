@@ -3,8 +3,9 @@
 `SITE_URL` must be the single overridable input for MkDocs' `site_url`: the
 repository default stays the production origin, `make docs-build` and the
 release jobs validate it through `scripts/validate-site-url.sh` (a non-empty
-value must be an absolute http(s) URL with a host and no whitespace or control
-characters, an empty value is unset, and an invalid scheme exits 2 before
+value must be an absolute http(s) URL with a host and a port in range
+0-65535, with no whitespace, control characters, backslash, query string or
+fragment; an empty value is unset, and an invalid scheme exits 2 before
 MkDocs starts), and the recipe captures the command-line value in
 `SITE_URL_RAW` with `$(value)` so make does not expand it as make syntax, then
 passes the validated value as a command-prefix assignment only (there is
@@ -47,6 +48,7 @@ PROD_ORIGIN = "https://tech-cheat-sheets-and-notes.vercel.app/"
 PROD_ORIGIN_NO_SLASH = "https://tech-cheat-sheets-and-notes.vercel.app"
 PREVIEW_ORIGIN = "https://preview.example.com/team/"
 INVALID_PREFIX = "ftp://example.com"
+UPLOAD_ARTIFACT_STEP_NAME = "Upload site artifact (audit only — not the deployment payload)"
 
 MK_CONFIG = REPO_ROOT / "mkdocs.yml"
 MAKEFILE = REPO_ROOT / "Makefile"
@@ -314,7 +316,12 @@ def test_makefile_docs_build_delegates_validation_to_shared_script():
 
 
 def test_site_url_validator_accepts_valid_values():
-    for value in ("https://example.com", "http://localhost:8000/", "https://example.com/a/b?x=1"):
+    for value in (
+        "https://example.com",
+        "http://localhost:8000/",
+        "https://example.com:65535/a/b/",
+        "https://example.com/a/b/",
+    ):
         result = subprocess.run(
             ["bash", str(SITE_URL_SCRIPT), value],
             capture_output=True,
@@ -401,6 +408,60 @@ def test_site_url_validator_rejects_whitespace_and_control_characters(value):
     assert result.returncode == 2, result.stderr
     assert result.stdout == ""
     assert "whitespace or control characters" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_reason"),
+    [
+        ("https://example.com/page?a=1&b=2", "query string or fragment"),
+        ("https://example.com/page#frag", "query string or fragment"),
+        ("https://example.com/page?a=1&b=2/#frag", "query string or fragment"),
+        ("https://example.com:99999999/", "0 and 65535"),
+        ("https://example.com:65536/", "0 and 65535"),
+        ("https://example.com/path\\with\\backslash", "backslash"),
+        ("https://example.com\\foo", "backslash"),
+    ],
+)
+def test_site_url_validator_rejects_query_fragment_port_and_backslash(
+    value: str, expected_reason: str
+):
+    """Query/fragment, out-of-range ports and backslashes are rejected.
+
+    A query or fragment makes MkDocs emit a root <loc> that carries them while
+    child URLs do not; browsers normalize a backslash to "/" so accepting it
+    would hand MkDocs an origin different from the one emitted. Ports outside
+    0-65535 are not usable either.
+    """
+    result = subprocess.run(
+        ["bash", str(SITE_URL_SCRIPT), value],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2, result.stderr
+    assert result.stdout == ""
+    assert expected_reason in result.stderr, result.stderr
+    assert "SITE_URL" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://example.com:65535/",
+        "https://[::1]:65535/",
+        "https://[::1]/",
+    ],
+)
+def test_site_url_validator_accepts_boundary_ports(value: str):
+    """A port of exactly 65535 and an IPv6 host without a port are valid."""
+    result = subprocess.run(
+        ["bash", str(SITE_URL_SCRIPT), value],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == value
 
 
 @pytest.mark.parametrize(
@@ -599,17 +660,51 @@ def test_release_build_and_deploy_receive_vars_site_url():
     ), "The deploy summary must not hardcode the production origin"
 
 
-def test_release_upload_step_is_audit_only():
-    """The build job's site artifact must be labelled audit-only and not deployed."""
-    workflow = _read(RELEASE)
+def _workflow_steps(workflow: dict) -> list[dict]:
+    """Return every step of every job in a parsed workflow."""
+    steps: list[dict] = []
+    for job in workflow["jobs"].values():
+        steps.extend(job.get("steps", []))
+    return steps
 
-    assert "- name: Upload site artifact (audit only — not the deployment payload)" in workflow
-    upload_index = workflow.index("- name: Upload site artifact (audit only")
-    deploy_build_index = workflow.index("- name: Build Project Artifacts")
+
+def test_release_upload_step_is_audit_only():
+    """The build job's site artifact must be labelled audit-only and not downloaded."""
+    workflow = yaml.safe_load(_read(RELEASE))
+    steps = _workflow_steps(workflow)
+
+    upload_step = next(
+        (step for step in steps if step.get("name") == UPLOAD_ARTIFACT_STEP_NAME),
+        None,
+    )
+    assert upload_step is not None, (
+        "Missing release step: Upload site artifact (audit only — not the deployment payload)"
+    )
+    assert upload_step["uses"].startswith("actions/upload-artifact@")
+    assert upload_step["with"]["name"] == "site"
+
+    # The audit-only property must be structural: no job may download the site
+    # artifact or pass it to actions/download-artifact. A comment is not enough,
+    # so a future download step fails this test instead of slipping through.
+    download_steps = [
+        step for step in steps if "actions/download-artifact" in str(step.get("uses", ""))
+    ]
+    assert download_steps == [], (
+        f"The site artifact is audit-only: no job may download it, found {download_steps}"
+    )
+
+    referenced_artifacts = [
+        step for step in steps if step.get("with", {}).get("artifact") == "site"
+    ]
+    assert referenced_artifacts == [], (
+        f"No step may download the site artifact by name, found {referenced_artifacts}"
+    )
+
+    upload_index = _read(RELEASE).index(f"- name: {UPLOAD_ARTIFACT_STEP_NAME}")
+    deploy_build_index = _read(RELEASE).index("- name: Build Project Artifacts")
     assert upload_index < deploy_build_index, (
         "The audit-only upload belongs in the build job before the deploy job"
     )
-    assert "no job downloads" in workflow.lower() or "not downloaded" in workflow.lower()
 
 
 def test_vercel_build_command_unchanged_without_duplicate_default():

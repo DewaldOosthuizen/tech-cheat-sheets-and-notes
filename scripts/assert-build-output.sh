@@ -13,6 +13,12 @@
 # origin with another origin is rejected, so a preview build cannot slip through
 # a canonical-only check.
 #
+# <loc> values are read from the XML document, not grepped out of the raw text,
+# so character references such as &amp; are decoded before the origin prefix is
+# compared; the raw text would otherwise contain "&amp;" and be reported as a
+# foreign origin. The same is true of a root loc carrying a query or fragment
+# that the sitemap escaped: only the decoded URL is checked.
+#
 # Exit codes: 0 when the build matches; 1 on a missing file, missing canonical,
 # wrong origin or mixed sitemap; 2 on an invalid expected origin or usage error.
 set -euo pipefail
@@ -20,6 +26,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VALIDATOR="$SCRIPT_DIR/validate-site-url.sh"
 DEFAULT_ORIGIN="https://tech-cheat-sheets-and-notes.vercel.app/"
+
+PYTHON_BIN=python3
+command -v "$PYTHON_BIN" >/dev/null 2>&1 || PYTHON_BIN=python
 
 expected="$DEFAULT_ORIGIN"
 sitemap=".vercel/output/static/sitemap.xml"
@@ -91,6 +100,27 @@ url_parts() {
   fi
 }
 
+# Print the decoded <loc> text of every entry in SITEMAP, one per line.
+# Parsing the XML document (instead of grepping the raw text) decodes character
+# references such as &amp; so the origin prefix is compared against the URL
+# actually emitted by MkDocs.
+sitemap_locs() {
+  "${PYTHON_BIN}" - "$1" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+try:
+    root = ET.parse(sys.argv[1]).getroot()
+except ET.ParseError as exc:
+    sys.stderr.write(f"::error::{sys.argv[1]} is not valid XML: {exc}\n")
+    sys.exit(1)
+
+for element in root.iter():
+    if element.tag.rsplit("}", 1)[-1] == "loc" and element.text:
+        print(element.text)
+PY
+}
+
 # Return 0 when ACTUAL is under EXPECTED: same scheme and host, and when
 # EXPECTED has a path, ACTUAL's path starts with it. EXPECTED is normalized to
 # end with "/", so a path prefix always has a "/" boundary — /team/ matches
@@ -140,11 +170,14 @@ if ! url_under_origin "$expected" "$actual"; then
   exit 1
 fi
 
-mapfile -t locs < <(grep -oP '<loc>\K[^<]+' "$sitemap" || true)
-if [ "${#locs[@]}" -eq 0 ]; then
+if ! locs_text="$(sitemap_locs "$sitemap")"; then
+  exit 1
+fi
+if [ -z "$locs_text" ]; then
   echo "::error::$sitemap contains no <loc> entries" >&2
   exit 1
 fi
+mapfile -t locs <<< "$locs_text"
 
 bad=()
 for loc in "${locs[@]}"; do

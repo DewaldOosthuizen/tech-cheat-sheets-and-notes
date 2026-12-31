@@ -316,6 +316,97 @@ def test_assert_build_output_rejects_missing_canonical(tmp_path: Path):
     assert "does not contain a canonical link" in result.stderr
 
 
+def test_assert_build_output_decodes_character_references_in_sitemap_locs(tmp_path: Path):
+    """An escaped &amp; in a <loc> must be compared as the decoded URL.
+
+    The locator is extracted from the XML document rather than the raw text, so
+    a root loc carrying a query/fragment with an escaped ampersand is compared
+    after decoding instead of being reported as a foreign origin.
+    """
+    index = tmp_path / "index.html"
+    index.write_text(
+        f'<!doctype html><html><head><link rel="canonical" href="{PREVIEW_ORIGIN}">'
+        "</head><body></body></html>\n",
+        encoding="utf-8",
+    )
+    sitemap = tmp_path / "sitemap.xml"
+    sitemap.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        f"<url><loc>{PREVIEW_ORIGIN}?a=1&amp;b=2/</loc></url>\n"
+        f"<url><loc>{PREVIEW_ORIGIN}docs/</loc></url>\n"
+        "</urlset>\n",
+        encoding="utf-8",
+    )
+
+    result = _run(
+        ASSERT,
+        "--expected",
+        PREVIEW_ORIGIN,
+        "--sitemap",
+        str(sitemap),
+        "--index",
+        str(index),
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_assert_build_output_rejects_escaped_foreign_origin_in_sitemap(tmp_path: Path):
+    """Decoding must not let a foreign origin hidden behind character refs pass."""
+    index, _ = _write_build(tmp_path, canonical=PREVIEW_ORIGIN, locs=[PREVIEW_ORIGIN])
+    sitemap = tmp_path / "mixed.xml"
+    sitemap.write_text(
+        "<urlset>\n"
+        f"<url><loc>{PREVIEW_ORIGIN}</loc></url>\n"
+        "<url><loc>https://other.example.com/?a=1&amp;b=2/</loc></url>\n"
+        "</urlset>\n",
+        encoding="utf-8",
+    )
+
+    result = _run(
+        ASSERT,
+        "--expected",
+        PREVIEW_ORIGIN,
+        "--sitemap",
+        str(sitemap),
+        "--index",
+        str(index),
+    )
+
+    assert result.returncode == 1
+    assert "outside the expected origin" in result.stderr
+    assert "https://other.example.com/?a=1&b=2/" in result.stderr
+
+
+def test_assert_build_output_rejects_malformed_sitemap(tmp_path: Path):
+    """A sitemap that is not valid XML must fail instead of being grepped."""
+    index = tmp_path / "index.html"
+    index.write_text(
+        f'<!doctype html><html><head><link rel="canonical" href="{PREVIEW_ORIGIN}">'
+        "</head><body></body></html>\n",
+        encoding="utf-8",
+    )
+    sitemap = tmp_path / "sitemap.xml"
+    sitemap.write_text(
+        "<urlset><url><loc>" + PREVIEW_ORIGIN + "</url></urlset>\n",
+        encoding="utf-8",
+    )
+
+    result = _run(
+        ASSERT,
+        "--expected",
+        PREVIEW_ORIGIN,
+        "--sitemap",
+        str(sitemap),
+        "--index",
+        str(index),
+    )
+
+    assert result.returncode == 1
+    assert "not valid XML" in result.stderr
+
+
 def test_assert_build_output_rejects_invalid_expected_origin(tmp_path: Path):
     index, sitemap = _write_build(tmp_path, canonical=PREVIEW_ORIGIN, locs=[PREVIEW_ORIGIN])
 

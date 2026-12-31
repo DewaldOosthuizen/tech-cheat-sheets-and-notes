@@ -7,12 +7,17 @@
 # With no argument, reads SITE_URL from the environment. With an argument, uses
 # that value (an empty argument is treated as unset).
 #
-# Prints the value MkDocs should receive — empty when SITE_URL is unset or empty
-# — and exits 0. A non-empty value must be an absolute http(s) URL with a host
-# and must not contain whitespace or control characters; otherwise it prints
-# the reason to stderr and exits 2, so the caller can abort before MkDocs
-# starts. The caller assigns the output and passes it as a command-prefix
-# assignment (or unsets it) so the value reaches only the build process.
+# Prints the value MkDocs should receive — empty when SITE_URL is unset or
+# empty — and exits 0. A non-empty value must be an absolute http(s) URL with
+# a host and a port in range 0-65535 and must not contain whitespace, control
+# characters, backslashes, a query string or a fragment. Those are rejected
+# because MkDocs canonicalizes and sitemap-encodes them inconsistently: a
+# query or fragment on site_url produces a root <loc> that does not match its
+# children, and browsers normalize a backslash to "/" so the emitted origin
+# would differ from the one the operator typed. A reason is printed to stderr
+# and the exit status is 2, so the caller can abort before MkDocs starts. The
+# caller assigns the output and passes it as a command-prefix assignment (or
+# unsets it) so the value reaches only the build process.
 #
 # The value is parsed with urllib.parse rather than by stripping a scheme
 # string: the scheme must be http or https case-insensitively and exactly
@@ -21,9 +26,9 @@
 # second scheme such as http://https://example.com as the host example.com.
 #
 # This is the single implementation of the rule: the Makefile docs-build target
-# and both release workflow jobs call it, so the allowed schemes, the host
-# requirement, the whitespace/control rejection, the unset behaviour and the
-# exit code cannot drift between them.
+# and both release workflow jobs call it, so the allowed schemes, the host and
+# port-range requirement, the whitespace/control/query/fragment/backslash
+# rejection, the unset behaviour and the exit code cannot drift between them.
 set -euo pipefail
 
 if [ "$#" -gt 0 ]; then
@@ -54,6 +59,13 @@ def fail(message: str) -> None:
     sys.exit(2)
 
 
+def valid_port(text: str) -> bool:
+    """Return True when TEXT is a decimal ASCII port in the 0-65535 range."""
+    if not text.isascii() or not text.isdigit():
+        return False
+    return 0 <= int(text) <= 65535
+
+
 try:
     parts = urlsplit(value)
 except ValueError as exc:
@@ -63,8 +75,20 @@ scheme = parts.scheme.lower()
 if scheme not in ("http", "https"):
     fail("must start with http:// or https://")
 
+# A backslash is not a URL delimiter, but browsers normalize it to "/" before
+# resolving the request. Accepting it would print a value whose origin differs
+# from the origin MkDocs emits, so reject it outright.
+if "\\" in value:
+    fail("must not contain a backslash")
+
 if not parts.netloc:
     fail("must include a host after http:// or https://")
+
+# A query or fragment makes MkDocs emit a root <loc> that only carries them,
+# while child URLs do not, so the sitemap mixes origins/paths and the build
+# assertion rejects it. Neither belongs in a base URL.
+if parts.query or parts.fragment:
+    fail("must not include a query string or fragment")
 
 # urlsplit splits the authority at the first '/', '?' or '#'. Validate the
 # authority itself so a second scheme smuggled into it
@@ -75,12 +99,18 @@ if hostport.startswith("["):
     if end == -1:
         fail("must include a valid host and port after http:// or https://")
     remainder = hostport[end + 1 :]
-    if remainder and (not remainder.startswith(":") or not remainder[1:].isdigit()):
-        fail("must include a valid host and port after http:// or https://")
+    if remainder and (not remainder.startswith(":") or not valid_port(remainder[1:])):
+        fail(
+            "must include a valid host and port after http:// or https:// "
+            "(port must be between 0 and 65535)"
+        )
 elif ":" in hostport:
     host, _, port = hostport.rpartition(":")
-    if not host or ":" in host or not port.isdigit():
-        fail("must include a valid host and port after http:// or https://")
+    if not host or ":" in host or not valid_port(port):
+        fail(
+            "must include a valid host and port after http:// or https:// "
+            "(port must be between 0 and 65535)"
+        )
 
 # Normalize the scheme to lowercase. MkDocs canonicalizes it, but the deploy
 # assertion compares the emitted origin with the built sitemap, so the
