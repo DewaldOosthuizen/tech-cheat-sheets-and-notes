@@ -184,6 +184,12 @@ third-party action, its version comment, its commit SHA, and each
 `uses:` line — in the pull request description before merging action
 updates.
 
+`actions/setup-python` is additionally bound to a reviewed SHA map, so its
+`# vX.Y.Z` comment must match a reviewed commit; a bumped setup-python SHA
+must be added to that map in the same change. For every other action the
+comment is advisory — the PR inventory and a reviewer catch a stale
+SHA/comment pair.
+
 Dependabot runs weekly (Mondays at 06:00 UTC) with intentionally
 independent groups: `github-actions`, `npm-dependencies`, and
 `uv-dependencies`. Never merge different ecosystems into one group. Each

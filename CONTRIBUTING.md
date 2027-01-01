@@ -603,8 +603,18 @@ regenerated `requirements-docs.txt`.
 Adding a new third-party action to either workflow requires adding its
 `owner/repo` name to `ALLOWED_ACTIONS` in
 `tests/test_workflow_dependency_policy.py`. Bumping an existing action's SHA
-or version comment does not require a test change; the allowlist is the
-review gate that catches an unpinned or unreviewed action.
+or version comment does not require a test change, except for
+`actions/setup-python`, which is bound to a reviewed SHA map
+(`SETUP_PYTHON_REVIEWED_SHAS`) in that test, so a downgraded commit wearing
+a refreshed `# vX.Y.Z` comment cannot pass. A bumped setup-python SHA must
+be added to that map, and to `SETUP_PYTHON_MIN_VERSION` when the version
+changes, in the same change.
+
+For every other allowlisted action the SHA is required, but the `# vX.Y.Z`
+comment is advisory: the test cannot resolve a tag to a commit, so the pull
+request description must list the action inventory (version, SHA, and each
+`uses:` line) and a reviewer compares it. The allowlist remains the gate
+that catches an unpinned or unreviewed action.
 
 Do not remove the `groups` field from
 `.github/dependabot.yml` during maintenance — dropping it reverts to
@@ -702,6 +712,12 @@ All GitHub Actions referenced in `.github/workflows/pr-gate.yml` and
 (40-character hexadecimal) commit SHA with a readable version comment,
 for example `actions/checkout@<40-character-sha>  # v7.0.1`. Movable tags
 such as `@vX` or `@latest` are prohibited.
+
+For `actions/setup-python`, the version comment must also match a commit in
+the reviewed SHA map the policy test enforces, so a downgraded commit wearing
+a refreshed comment is rejected. For every other action the comment is
+advisory, and the action inventory in the pull request description is what
+catches a stale SHA/comment pair.
 
 Review the action inventory — every third-party action, its version
 comment, its commit SHA, and each `uses:` line — in the pull request
