@@ -101,12 +101,26 @@ def _scope_bindings(tree: ast.AST) -> dict[int, dict[str, bool]]:
 
     A name bound by a parameter or an assignment shadows the ``sys`` module;
     a name imported from ``sys`` (or an alias of it) still refers to it.
-    Nested function, lambda and class scopes are separate entries.
+    Comprehension targets bind in their own scope in Python 3, so they must
+    shadow names used in the element expression.  Nested function, lambda
+    and class scopes are separate entries.
     """
     bindings: dict[int, dict[str, bool]] = {id(tree): {}}
 
     def bind(scope_id: int, name: str, refers_to_sys: bool) -> None:
         bindings.setdefault(scope_id, {})[name] = refers_to_sys
+
+    def comprehension_names(target: ast.expr) -> list[str]:
+        if isinstance(target, ast.Name):
+            return [target.id]
+        if isinstance(target, (ast.Tuple, ast.List)):
+            names: list[str] = []
+            for element in target.elts:
+                names.extend(comprehension_names(element))
+            return names
+        if isinstance(target, ast.Starred):
+            return comprehension_names(target.value)
+        return []
 
     def dispatch(node: ast.AST, scope_id: int) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -152,8 +166,25 @@ def _scope_bindings(tree: ast.AST) -> dict[int, dict[str, bool]]:
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             for name in node.names:
                 bind(scope_id, name, name in {"sys", "path"})
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # Comprehension targets bind in their own scope; the iterable and
+            # guards are evaluated in the enclosing scope.
+            child_scope = id(node)
+            for generator in node.generators:
+                for target_name in comprehension_names(generator.target):
+                    bind(child_scope, target_name, False)
+                walk([generator.iter], scope_id)
+                for condition in generator.ifs:
+                    walk([condition], scope_id)
+            element = node.key if isinstance(node, ast.DictComp) else node.elt
+            walk([element], child_scope)
         elif isinstance(node, ast.comprehension):
-            # Comprehension targets bind in their own scope.
+            # A comprehension reached on its own (not from a ListComp and
+            # friends): targets bind in a child scope, iterables/guards in the
+            # enclosing scope.
+            child_scope = id(node)
+            for target_name in comprehension_names(node.target):
+                bind(child_scope, target_name, False)
             walk([node.iter], scope_id)
             for condition in node.ifs:
                 walk([condition], scope_id)
@@ -185,7 +216,16 @@ def _shadowed_name_ids(
         while current is not None:
             if isinstance(
                 current,
-                (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
+                (
+                    ast.FunctionDef,
+                    ast.AsyncFunctionDef,
+                    ast.ClassDef,
+                    ast.Lambda,
+                    ast.ListComp,
+                    ast.SetComp,
+                    ast.DictComp,
+                    ast.GeneratorExp,
+                ),
             ):
                 scopes.append(id(current))
             current = parents.get(id(current))
@@ -239,9 +279,21 @@ def _sys_path_mutations(source: str) -> list[int]:
             return False
         return sys_aliases.get(node.id, node.id) == "sys"
 
+    def is_sys_path_name(node: ast.Name) -> bool:
+        """True when *node* denotes ``sys.path`` through a module or alias.
+
+        A name rebound by a parameter, local, class attribute, closure or
+        comprehension target shadows the import, so the binding check must
+        apply to ``from sys import path`` aliases as well as the ``sys``
+        module itself.
+        """
+        if id(node) in shadowed_names:
+            return False
+        return node.id in path_aliases or sys_aliases.get(node.id, node.id) == "sys"
+
     def resolves_to_sys_path(node: ast.expr) -> bool:
         if isinstance(node, ast.Name):
-            return node.id in path_aliases or is_sys_name(node)
+            return is_sys_path_name(node)
         if isinstance(node, ast.Attribute):
             return (
                 node.attr == "path" and isinstance(node.value, ast.Name) and is_sys_name(node.value)
@@ -438,6 +490,58 @@ class TestMermaidValidationBootstrapOwnership:
                 "import sys\n\ndef f():\n    from sys import path\n    path.append('x')\n",
                 [5],
             ),
+            (
+                "module-level from sys import path write",
+                "from sys import path\npath.append('x')\n",
+                [2],
+            ),
+            (
+                "from sys import path rebound locally",
+                "import sys\n"
+                "\n"
+                "def f():\n"
+                "    from sys import path\n"
+                "    path = []\n"
+                "    path.append('x')\n",
+                [],
+            ),
+            (
+                "from sys import path parameter",
+                "from sys import path\n\ndef f(path):\n    path.append('x')\n",
+                [],
+            ),
+            (
+                "from sys import path closure",
+                "from sys import path\n"
+                "\n"
+                "def outer():\n"
+                "    path = []\n"
+                "\n"
+                "    def inner():\n"
+                "        path.append('x')\n"
+                "    inner()\n",
+                [],
+            ),
+            (
+                "from sys import path class body",
+                "from sys import path\n\nclass C:\n    path = []\n    path.append('x')\n",
+                [],
+            ),
+            (
+                "comprehension target shadows sys",
+                "import sys\nX = [sys.path.append(p) for sys in [[1]]]\n",
+                [],
+            ),
+            (
+                "comprehension target shadows path alias",
+                "from sys import path\nX = [path.append(p) for path in [[1]]]\n",
+                [],
+            ),
+            (
+                "comprehension still sees the real alias",
+                "import sys\nX = [sys.path.append(p) for p in [1]]\n",
+                [2],
+            ),
         ],
     )
     def test_sys_path_guard_scope_aware_resolution(self, label, source, expected):
@@ -445,7 +549,8 @@ class TestMermaidValidationBootstrapOwnership:
 
         The guard must see ``sys.path: list = []`` (an annotated rebinding
         the older scanner missed) and must not flag a ``sys.path`` write that
-        goes through a local named ``sys`` or an alias of it, in any scope.
+        goes through a local named ``sys``, a ``from sys import path`` alias,
+        or a comprehension target, in any scope.
         """
         assert sorted(_sys_path_mutations(source)) == sorted(expected), label
 

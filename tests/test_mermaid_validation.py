@@ -3593,12 +3593,15 @@ class TestProbeClass:
         the imported module itself.  It covers every mutable container type
         in the AST factory list through the ``collections.abc`` ABCs, and it
         inspects every function/lambda reachable from the module and class
-        namespaces, including keyword-only defaults, because a default is
-        evaluated once when the callable is created and is therefore shared
-        state even though the callable is not a container.  Module-level
-        object instances are inspected through their attributes too: the
-        instance itself is not a container, but the state it holds is shared
-        with every test that sees it.
+        namespaces, including keyword-only defaults and closure cells, because
+        a default or a captured cell is evaluated or bound once and is
+        therefore shared state even though the callable is not a container.
+        Module-level object instances are inspected through their attributes
+        too, including slots-only instances that have no ``__dict__``, because
+        the instance itself is not a container but the state it holds is
+        shared with every test that sees it.  It inspects state reachable from
+        those namespaces at collection time; it does not call factories or
+        observe attributes created after import.
         """
         offenders: list[str] = []
 
@@ -3613,31 +3616,91 @@ class TestProbeClass:
                 (MutableMapping, MutableSequence, MutableSet, bytearray),
             )
 
+        def iter_instance_attributes(value: object) -> Iterator[tuple[str, object]]:
+            """Yield (name, value) for an instance's state, including slots.
+
+            ``vars`` covers ordinary instances; a class using ``__slots__``
+            has no ``__dict__``, so its slots are read through the slot
+            descriptor.  Unfilled slots are skipped, slots inherited through
+            the MRO are included, and ``__dict__``/``__weakref__`` slots are
+            skipped because ``vars`` already supplies the dictionary.
+            """
+            try:
+                instance_dict = vars(value)
+            except TypeError:
+                pass
+            else:
+                yield from instance_dict.items()
+
+            seen: set[str] = set()
+            for klass in type(value).__mro__:
+                slots = klass.__dict__.get("__slots__", ())
+                if isinstance(slots, str):
+                    slots = (slots,)
+                for slot in slots:
+                    if not isinstance(slot, str) or slot in {"__dict__", "__weakref__"}:
+                        continue
+                    if slot in seen:
+                        continue
+                    seen.add(slot)
+                    try:
+                        yield slot, object.__getattribute__(value, slot)
+                    except AttributeError:
+                        continue  # slot has not been assigned yet
+
         def is_module_level_instance(value: object) -> bool:
             """True for instances of classes defined in this test module.
 
-            Only user-defined classes are inspected: their ``__dict__`` is
-            small and deliberate, unlike third-party objects that may grow
-            caches or lazily loaded state.  Modules, functions, classes and
-            containers are excluded because the walk and the defaults scan
-            already cover them.
+            Only user-defined classes are inspected: their state is small and
+            deliberate, unlike third-party objects that may grow caches or
+            lazily loaded state.  Modules, functions, classes and containers
+            are excluded because the walk and the defaults scan already cover
+            them.  Instances using ``__slots__`` are included even though
+            they have no ``__dict__``; ``iter_instance_attributes`` reads
+            their slots.
             """
             return (
                 not isinstance(value, (types.ModuleType, types.FunctionType, type))
                 and not is_mutable_runtime_value(value)
                 and type(value).__module__ == __name__
-                and hasattr(value, "__dict__")
             )
 
-        def has_mutable_defaults(func: types.FunctionType) -> bool:
-            """True when *func* binds a mutable default or keyword-only default."""
+        def closure_values(func: types.FunctionType) -> Iterator[object]:
+            """Yield the objects captured by *func*'s closure cells."""
+            closure = getattr(func, "__closure__", None)
+            if not closure:
+                return
+            for cell in closure:
+                try:
+                    yield cell.cell_contents
+                except ValueError:
+                    continue  # empty cell
+
+        def has_shared_state(func: types.FunctionType, _seen: set[int] | None = None) -> bool:
+            """True when *func* binds shared mutable state in a default or closure.
+
+            Defaults are evaluated once when the callable is created and
+            closure cells are captured once per enclosing call, so both are
+            shared state even though the callable itself is not a container.
+            """
+            if _seen is None:
+                _seen = set()
+            if id(func) in _seen:
+                return False
+            _seen.add(id(func))
+
+            def binds(value: object) -> bool:
+                if is_mutable_runtime_value(value):
+                    return True
+                return isinstance(value, types.FunctionType) and has_shared_state(value, _seen)
+
             defaults = func.__defaults__ or ()
-            if any(is_mutable_runtime_value(default) for default in defaults):
+            if any(binds(default) for default in defaults):
                 return True
             kwdefaults = func.__kwdefaults__
-            return isinstance(kwdefaults, dict) and any(
-                is_mutable_runtime_value(value) for value in kwdefaults.values()
-            )
+            if isinstance(kwdefaults, dict) and any(binds(value) for value in kwdefaults.values()):
+                return True
+            return any(binds(captured) for captured in closure_values(func))
 
         def is_module_function(value: object) -> bool:
             """True for functions/lambdas defined in this test module."""
@@ -3675,8 +3738,8 @@ class TestProbeClass:
             for nested in iter_nested_values(value):
                 if is_mutable_runtime_value(nested):
                     found.append("holds a mutable container")
-                elif isinstance(nested, types.FunctionType) and has_mutable_defaults(nested):
-                    found.append("binds a callable with a mutable default")
+                elif isinstance(nested, types.FunctionType) and has_shared_state(nested):
+                    found.append("binds a callable with a mutable default or closure")
             return found
 
         def module_global_offenders(namespace: Mapping[str, object]) -> list[str]:
@@ -3699,7 +3762,7 @@ class TestProbeClass:
                     f"module global {name!r} {message}" for message in nested_state_offenders(value)
                 )
                 if is_module_level_instance(value):
-                    for attribute, attribute_value in vars(value).items():
+                    for attribute, attribute_value in iter_instance_attributes(value):
                         if attribute.startswith("__"):
                             continue
                         found.extend(
@@ -3723,6 +3786,34 @@ class TestProbeClass:
                     # defaults just like module-level ones.
                     functions.extend(collect_user_functions(vars(value), f"{prefix}{name}."))
             return functions
+
+        def class_global_offenders(namespace: Mapping[str, object]) -> list[str]:
+            """Report mutable attributes bound on classes in *namespace*.
+
+            Scans module-level classes and classes nested inside them, so a
+            mutable attribute hidden on a nested class is still reported.
+            Private attributes and the ``pytestmark`` injected by pytest on
+            test classes are skipped; everything else is checked with the
+            same nested-state walk used for globals and instances.
+            """
+            found: list[str] = []
+
+            def scan(class_name: str, cls: type) -> None:
+                for attribute, attribute_value in vars(cls).items():
+                    if attribute.startswith("__") or attribute == "pytestmark":
+                        continue
+                    found.extend(
+                        f"class {class_name}.{attribute} {message}"
+                        for message in nested_state_offenders(attribute_value)
+                    )
+                for nested_name, nested_value in vars(cls).items():
+                    if isinstance(nested_value, type) and nested_value.__module__ == __name__:
+                        scan(f"{class_name}.{nested_name}", nested_value)
+
+            for class_name, value in namespace.items():
+                if isinstance(value, type) and value.__module__ == __name__:
+                    scan(class_name, value)
+            return found
 
         # Self-check: the runtime classifier must cover every mutable type
         # the AST factory list names, not just the builtin trio.  Without
@@ -3770,7 +3861,7 @@ class TestProbeClass:
             "runtime scan over-flagged an immutable instance attribute"
         )
 
-        # Self-checks: the defaults scan must see lambdas and keyword-only
+        # Self-checks: the shared-state scan must see lambdas and keyword-only
         # defaults, not just positional function defaults.  The probes are
         # built at runtime so this test source carries no mutable default
         # (which the AST guard would flag).
@@ -3792,27 +3883,92 @@ class TestProbeClass:
         def immutable_defaults_probe(acc=1, *, kw=None):
             return acc, kw
 
-        assert has_mutable_defaults(with_mutable_defaults(lambda acc: acc, ([],))), (
-            "runtime defaults scan missed a lambda positional default"
+        assert has_shared_state(with_mutable_defaults(lambda acc: acc, ([],))), (
+            "runtime shared-state scan missed a lambda positional default"
         )
-        assert has_mutable_defaults(with_mutable_kwdefaults(kwonly_probe, {"acc": []})), (
-            "runtime defaults scan missed a keyword-only default"
+        assert has_shared_state(with_mutable_kwdefaults(kwonly_probe, {"acc": []})), (
+            "runtime shared-state scan missed a keyword-only default"
         )
-        assert not has_mutable_defaults(immutable_defaults_probe), (
-            "runtime defaults scan over-flagged immutable defaults"
+        assert not has_shared_state(immutable_defaults_probe), (
+            "runtime shared-state scan over-flagged immutable defaults"
         )
+
+        # Self-check: slots-only instances (no __dict__) are inspected through
+        # their slot descriptors, and closures over mutable containers are
+        # reported through the captured cells.  Both are built at runtime so
+        # this test source carries no module-level mutable state (the AST
+        # guard would flag a module-level instance literal).
+        _SlotHolder = type(
+            "_SlotHolder",
+            (),
+            {
+                "__module__": __name__,
+                "__slots__": ("state",),
+                "__init__": lambda self: setattr(self, "state", []),
+            },
+        )
+        assert module_global_offenders({"_SLOT": _SlotHolder()}) == [
+            "module global '_SLOT'.state holds a mutable container"
+        ], "runtime scan missed mutable state in a __slots__ instance"
+
+        def make_closure_holder():
+            items = []
+
+            def closure():
+                return items.append
+
+            return closure
+
+        assert module_global_offenders({"_CLOSURE": make_closure_holder()}) == [
+            "module global '_CLOSURE' binds a callable with a mutable default or closure"
+        ], "runtime scan missed a mutable closure cell"
+
+        # Self-check: the class scan must report a mutable class attribute and
+        # a mutable attribute on a nested class, while not over-flagging
+        # immutable ones.  The classes are built with type() so the test source
+        # carries no class-scope literal the AST guard would flag.
+        _MutableClass = type(
+            "_MutableClass",
+            (),
+            {"__module__": __name__, "TABLE": []},
+        )
+        _ImmutableClass = type(
+            "_ImmutableClass",
+            (),
+            {"__module__": __name__, "LABEL": "fixed"},
+        )
+        _NestedClass = type(
+            "_NestedClass",
+            (),
+            {"__module__": __name__, "INNER": []},
+        )
+        _OuterClass = type(
+            "_OuterClass",
+            (),
+            {"__module__": __name__, "NESTED": _NestedClass, "LABEL": "fixed"},
+        )
+        assert class_global_offenders(
+            {
+                "_MUTABLE": _MutableClass,
+                "_IMMUTABLE": _ImmutableClass,
+                "_OUTER": _OuterClass,
+            }
+        ) == [
+            "class _MUTABLE.TABLE holds a mutable container",
+            "class _OUTER.NESTED.INNER holds a mutable container",
+        ], "runtime class scan missed a mutable class attribute"
 
         # Self-check: the walk must look inside immutable containers for
         # mutable state and shared defaults, not just at the top-level
         # binding, and must not over-flag immutable lambda defaults.
         assert any(
             is_mutable_runtime_value(child)
-            or (isinstance(child, types.FunctionType) and has_mutable_defaults(child))
+            or (isinstance(child, types.FunctionType) and has_shared_state(child))
             for child in iter_nested_values((lambda acc=[]: acc,))
         ), "runtime walk missed a mutable default nested in a tuple"
         assert not any(
             is_mutable_runtime_value(child)
-            or (isinstance(child, types.FunctionType) and has_mutable_defaults(child))
+            or (isinstance(child, types.FunctionType) and has_shared_state(child))
             for child in iter_nested_values((lambda acc=1: acc,))
         ), "runtime walk over-flagged an immutable lambda default in a tuple"
         assert any(
@@ -3826,25 +3982,11 @@ class TestProbeClass:
         ], "runtime module globals did not exempt pytestmark"
 
         for label, func in collect_user_functions(globals(), ""):
-            if has_mutable_defaults(func):
-                offenders.append(f"{label} binds a mutable default")
+            if has_shared_state(func):
+                offenders.append(f"{label} binds a shared default or closure")
 
         offenders.extend(module_global_offenders(globals()))
-
-        for class_name, value in globals().items():
-            if not (isinstance(value, type) and value.__module__ == __name__):
-                continue
-            for attribute, attribute_value in vars(value).items():
-                if attribute.startswith("__"):
-                    continue
-                # pytest injects ``pytestmark`` on test classes; it holds
-                # marks, not shared mutable state.
-                if attribute == "pytestmark":
-                    continue
-                offenders.extend(
-                    f"class {class_name}.{attribute} {message}"
-                    for message in nested_state_offenders(attribute_value)
-                )
+        offenders.extend(class_global_offenders(globals()))
 
         assert offenders == [], (
             "mutable container bound at module or class scope; "
