@@ -281,10 +281,10 @@ def _split_table_row(line: str) -> list[str]:
 def _find_abbrev_table(text: str) -> tuple[int, list[str], list[str]]:
     """Return the header row index, header cells, and separator cells.
 
-    Locates the first two-column pipe table whose first header cell is
-    ``Abbreviation`` (case-insensitive) and returns its header row index, its
-    header cells, and the cells of the alignment separator row, exactly as the
-    table parser sees them.
+    Locates the first two-column pipe table whose header row is exactly
+    ``Abbreviation | Definition`` (both cells compared case-insensitively) and
+    returns its header row index, its header cells, and the cells of the
+    alignment separator row, exactly as the table parser sees them.
 
     Args:
         text: The contents of the AWS abbreviations Markdown file.
@@ -293,19 +293,30 @@ def _find_abbrev_table(text: str) -> tuple[int, list[str], list[str]]:
         The header row index, the header cells, and the separator cells.
 
     Raises:
-        ValueError: If the table has no header row or no separator row.
+        ValueError: If the table has no header row or no separator row. When
+            no full-width header matches, the message names the header row
+            that only had an ``Abbreviation`` first cell, if one was seen.
     """
     lines = text.splitlines()
+    first_cell_candidate: list[str] | None = None
     for index, line in enumerate(lines):
         if not line.strip().startswith("|"):
             continue
         header = _split_table_row(line)
         if len(header) != 2 or header[0].lower() != "abbreviation":
             continue
+        first_cell_candidate = header
+        if header[1].lower() != "definition":
+            continue
         if index + 1 >= len(lines):
             raise ValueError("Abbreviations table has no separator row")
         return index, header, _split_table_row(lines[index + 1])
-    raise ValueError("No '| Abbreviation | Definition |' header row found")
+    hint = (
+        f" (last header with an 'Abbreviation' first cell: {first_cell_candidate!r})"
+        if first_cell_candidate is not None
+        else ""
+    )
+    raise ValueError(f"No '| Abbreviation | Definition |' header row found{hint}")
 
 
 def _parse_abbrev_rows(text: str) -> list[tuple[str, str]]:
@@ -363,9 +374,16 @@ def _abbreviation_diff_message(actual: list[str], expected: list[str]) -> str:
         expected: Pinned abbreviation values in file order.
 
     Returns:
-        A message naming missing and unexpected values, or noting that the
-        same values appear in a different order.
+        A message naming missing and unexpected values, noting that the same
+        values appear with different multiplicities or in a different order,
+        confirming that the sequences match, or naming the first index where
+        they diverge.
     """
+    if actual == expected:
+        return (
+            "Parsed abbreviation rows match the pinned sequence; "
+            f"expected {len(expected)} rows, got {len(actual)}"
+        )
     missing = sorted(set(expected) - set(actual))
     unexpected = sorted(set(actual) - set(expected))
     if missing or unexpected:
@@ -530,6 +548,68 @@ class TestAbbreviationContentUnescaping:
     def test_parser_rejects_malformed_input(self, text: str, match: str) -> None:
         with pytest.raises(ValueError, match=match):
             _parse_abbrev_rows(text)
+
+
+class TestFindAbbrevTableHeader:
+    """The table locator requires the documented two-cell header."""
+
+    def test_accepts_definition_second_cell(self) -> None:
+        text = "| Abbreviation | Definition |\n| --- | --- |\n| RDS | value |\n"
+        header_index, header, separator = _find_abbrev_table(text)
+        assert header_index == 0
+        assert header == ["Abbreviation", "Definition"]
+        assert separator == ["---", "---"]
+
+    def test_rejects_other_second_header_cell(self) -> None:
+        text = "| Abbreviation | Term |\n| --- | --- |\n| RDS | value |\n"
+        with pytest.raises(ValueError, match=r"header row found.*'Term'"):
+            _find_abbrev_table(text)
+
+
+class TestAbbreviationDiffMessage:
+    """The diff helper covers each mismatch branch and the first divergence."""
+
+    @pytest.mark.parametrize(
+        ("actual", "expected", "fragments"),
+        [
+            pytest.param(
+                ["RDS"],
+                ["EC2", "S3"],
+                ["missing: ['EC2', 'S3']", "unexpected: ['RDS']", " at index 0"],
+                id="missing-and-unexpected",
+            ),
+            pytest.param(
+                ["EC2", "EC2"],
+                ["EC2"],
+                ["different multiplicities", "expected 1 rows, got 2"],
+                id="different-multiplicities",
+            ),
+            pytest.param(
+                ["EC2", "S3"],
+                ["S3", "EC2"],
+                ["different order", " at index 0"],
+                id="different-order",
+            ),
+            pytest.param(
+                ["EC2", "S3", "X"],
+                ["EC2", "S3", "Y"],
+                ["missing: ['Y']", "unexpected: ['X']", " at index 2"],
+                id="first-difference-index",
+            ),
+            pytest.param(
+                ["EC2", "S3"],
+                ["EC2", "S3"],
+                ["match the pinned sequence", "expected 2 rows, got 2"],
+                id="identical",
+            ),
+        ],
+    )
+    def test_describes_diff_branches(
+        self, actual: list[str], expected: list[str], fragments: list[str]
+    ) -> None:
+        message = _abbreviation_diff_message(actual, expected)
+        for fragment in fragments:
+            assert fragment in message, f"{fragment!r} not in: {message!r}"
 
 
 class TestAwsAbbreviationsFileExists:
