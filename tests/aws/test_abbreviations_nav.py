@@ -164,11 +164,28 @@ class TestAbbreviationUnescaping:
 _SEPARATOR_CELL_RE = re.compile(r"^:?-+:?$")
 
 
+def _is_escaped(text: str, index: int) -> bool:
+    """Return whether the character at ``index`` is preceded by a backslash.
+
+    Args:
+        text: The string to inspect.
+        index: The index of the character to test.
+
+    Returns:
+        ``True`` when the character at ``index`` is preceded by a backslash,
+        else ``False``.
+    """
+    return index > 0 and text[index - 1] == "\\"
+
+
 def _split_table_row(line: str) -> list[str]:
     """Split a Markdown table row on unescaped pipes.
 
     A pipe preceded by a backslash is treated as literal text inside a cell
     rather than a column separator, and is unescaped in the returned cell.
+    Leading and trailing pipes are delimiters only when they are unescaped, so
+    a row that omits its closing delimiter keeps a trailing escaped pipe in its
+    last cell.
 
     Args:
         line: One line from a Markdown table.
@@ -177,12 +194,42 @@ def _split_table_row(line: str) -> list[str]:
         The row's cells, stripped and with ``\\|`` unescaped to ``|``.
     """
     stripped = line.strip()
-    if stripped.startswith("|"):
+    if stripped.startswith("|") and not _is_escaped(stripped, 0):
         stripped = stripped[1:]
-    if stripped.endswith("|"):
+    if stripped.endswith("|") and not _is_escaped(stripped, len(stripped) - 1):
         stripped = stripped[:-1]
     cells = re.split(r"(?<!\\)\|", stripped)
     return [cell.replace("\\|", "|").strip() for cell in cells]
+
+
+def _find_abbrev_table(text: str) -> tuple[int, list[str], list[str]]:
+    """Return the header row index, header cells, and separator cells.
+
+    Locates the first two-column pipe table whose first header cell is
+    ``Abbreviation`` (case-insensitive) and returns its header row index, its
+    header cells, and the cells of the alignment separator row, exactly as the
+    table parser sees them.
+
+    Args:
+        text: The contents of the AWS abbreviations Markdown file.
+
+    Returns:
+        The header row index, the header cells, and the separator cells.
+
+    Raises:
+        ValueError: If the table has no header row or no separator row.
+    """
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if not line.strip().startswith("|"):
+            continue
+        header = _split_table_row(line)
+        if len(header) != 2 or header[0].lower() != "abbreviation":
+            continue
+        if index + 1 >= len(lines):
+            raise ValueError("Abbreviations table has no separator row")
+        return index, header, _split_table_row(lines[index + 1])
+    raise ValueError("No '| Abbreviation | Definition |' header row found")
 
 
 def _parse_abbrev_rows(text: str) -> list[tuple[str, str]]:
@@ -205,26 +252,14 @@ def _parse_abbrev_rows(text: str) -> list[tuple[str, str]]:
         ValueError: If the table header, its separator, or any data row is
             malformed.
     """
-    lines = text.splitlines()
-    header_index = None
-    for index, line in enumerate(lines):
-        if line.strip().startswith("|"):
-            cells = _split_table_row(line)
-            if len(cells) == 2 and cells[0].lower() == "abbreviation":
-                header_index = index
-                break
-    if header_index is None:
-        raise ValueError("No '| Abbreviation | Definition |' header row found")
-
-    if header_index + 1 >= len(lines):
-        raise ValueError("Abbreviations table has no separator row")
-    separator = _split_table_row(lines[header_index + 1])
+    header_index, _header, separator = _find_abbrev_table(text)
     if len(separator) != 2 or not all(_SEPARATOR_CELL_RE.match(cell) for cell in separator):
         raise ValueError(
             "Expected a two-column alignment separator after the abbreviations "
             f"header, got {separator!r}"
         )
 
+    lines = text.splitlines()
     rows = []
     for line_number in range(header_index + 2, len(lines)):
         line = lines[line_number]
@@ -322,6 +357,10 @@ class TestAbbreviationContentUnescaping:
             ("ESCAPED", "A | B & C"),
         ]
 
+    def test_keeps_trailing_escaped_pipe_without_closing_delimiter(self) -> None:
+        text = "| Abbreviation | Definition |\n| --- | --- |\n| RDS | A \\| B\n"
+        assert _parse_abbrev_rows(text) == [("RDS", "A | B")]
+
     @pytest.mark.parametrize(
         "separator",
         (":---|:---:|", "---:|---:", ":---|---:", "---|:---:", "---:|---"),
@@ -389,10 +428,13 @@ class TestAwsAbbreviationsTableStructure:
     """The AWS abbreviations file must contain a two-column Markdown table."""
 
     def test_table_header_present(self, aws_abbrev_text):
-        assert "| Abbreviation | Definition |" in aws_abbrev_text
+        _, header, _ = _find_abbrev_table(aws_abbrev_text)
+        assert [cell.lower() for cell in header] == ["abbreviation", "definition"]
 
     def test_table_separator_present(self, aws_abbrev_text):
-        assert "| --- | --- |" in aws_abbrev_text
+        _, _, separator = _find_abbrev_table(aws_abbrev_text)
+        assert len(separator) == 2
+        assert all(_SEPARATOR_CELL_RE.match(cell) for cell in separator)
 
 
 class TestAwsAbbreviationsAlphaOrder:
