@@ -582,11 +582,15 @@ the intended merge target.
 A Dependabot `uv` PR changes `uv.lock`, but Dependabot cannot run
 `make update-docs-reqs`. If the bump touches the `docs` extra or a shared
 transitive dependency, `requirements-docs.txt` must be regenerated and
-committed with the update; otherwise the `check-docs-deps` gate fails,
-because it diffs the committed file against
-`uv export --extra docs --no-dev`. After merging a uv PR that changes
-`uv.lock`, run `make update-docs-reqs` and `make check-docs-deps` and commit
-the regenerated `requirements-docs.txt`.
+committed in the same PR as the update; otherwise the `check-docs-deps` gate
+fails, because it diffs the committed file against
+`uv export --extra docs --no-dev`. Run `make update-docs-reqs` and
+`make check-docs-deps` before merging so the regenerated file is part of the
+same commit as the bump.
+
+If a uv PR is merged without the regenerated file, open a follow-up PR that
+runs `make update-docs-reqs` and `make check-docs-deps` and commits the
+regenerated `requirements-docs.txt`.
 
 Adding a new third-party action to either workflow requires adding its
 `owner/repo` name to `ALLOWED_ACTIONS` in

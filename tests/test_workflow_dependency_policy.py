@@ -241,6 +241,9 @@ def _dependabot_violations(text: str, source: str = ".github/dependabot.yml") ->
     missing = sorted(set(REQUIRED_ECOSYSTEMS) - set(entries))
     if missing:
         violations.append(f"{source}: missing update entries for {missing}")
+    unexpected = sorted(set(entries) - set(REQUIRED_ECOSYSTEMS))
+    if unexpected:
+        violations.append(f"{source}: unexpected update entries for {unexpected}")
 
     for ecosystem in REQUIRED_ECOSYSTEMS:
         entry = entries.get(ecosystem)
@@ -272,6 +275,9 @@ def _dependabot_violations(text: str, source: str = ".github/dependabot.yml") ->
                 )
             if group.get("patterns") != ["*"]:
                 violations.append(f"{source}: {ecosystem} group {group_name!r} must pattern '*'")
+        unexpected_groups = sorted(set(groups) - {group_name})
+        if unexpected_groups:
+            violations.append(f"{source}: {ecosystem} has unexpected groups {unexpected_groups}")
         labels = entry.get("labels", [])
         if not isinstance(labels, list):
             violations.append(f"{source}: {ecosystem} 'labels' must be a list")
@@ -293,6 +299,40 @@ def _dependabot_text_with(ecosystem: str, **changes: object) -> str:
     entry = next(item for item in config["updates"] if item["package-ecosystem"] == ecosystem)
     for key, value in changes.items():
         entry[key] = value
+    return yaml.safe_dump(config, sort_keys=False)
+
+
+def _group_change(ecosystem: str, mutation: str) -> dict[str, object]:
+    """Return a ``groups`` value that applies ``mutation`` to one ecosystem."""
+    group_name = REQUIRED_GROUPS[ecosystem]
+    group: dict[str, object] = {"applies-to": "version-updates", "patterns": ["*"]}
+    if mutation == "missing":
+        return {"groups": {}}
+    if mutation == "renamed":
+        return {"groups": {f"{group_name}-lock": group}}
+    if mutation == "wrong-applies-to":
+        return {"groups": {group_name: {**group, "applies-to": "security-updates"}}}
+    if mutation == "wrong-pattern":
+        return {"groups": {group_name: {**group, "patterns": ["*", "other"]}}}
+    if mutation == "extra":
+        return {"groups": {group_name: group, "extra-group": group}}
+    raise ValueError(f"unknown group mutation: {mutation!r}")
+
+
+def _dependabot_text_with_duplicate_ecosystem(ecosystem: str) -> str:
+    """Return a copy of the config with one update entry duplicated."""
+    config = yaml.safe_load(DEPENDABOT_TEXT)
+    entry = next(item for item in config["updates"] if item["package-ecosystem"] == ecosystem)
+    config["updates"].append(dict(entry))
+    return yaml.safe_dump(config, sort_keys=False)
+
+
+def _dependabot_text_with_extra_ecosystem(ecosystem: str = "cargo") -> str:
+    """Return a copy of the config with one non-required ecosystem entry."""
+    config = yaml.safe_load(DEPENDABOT_TEXT)
+    config["updates"].append(
+        {"package-ecosystem": ecosystem, "directory": "/", "schedule": {"interval": "weekly"}}
+    )
     return yaml.safe_dump(config, sort_keys=False)
 
 
@@ -359,65 +399,16 @@ class TestWorkflowActionPinning:
 class TestDependabotGrouping:
     """Dependabot keeps four ecosystems on one weekly cadence with independent groups."""
 
-    def test_all_four_ecosystems_are_configured(self):
-        entries = _dependabot_entries()
-        assert set(entries) == set(REQUIRED_ECOSYSTEMS), (
-            f"expected {sorted(REQUIRED_ECOSYSTEMS)}, found {sorted(entries)}"
-        )
+    def test_compliant_configuration_has_no_violations(self):
+        """The single validator accepts the reviewed configuration."""
+        violations = _dependabot_violations(DEPENDABOT_TEXT, DEPENDABOT.name)
+        assert violations == [], "\n".join(violations)
 
     @pytest.mark.parametrize("ecosystem", REQUIRED_ECOSYSTEMS, ids=lambda value: value)
-    def test_each_ecosystem_is_scheduled_weekly(self, ecosystem: str):
-        schedule = _dependabot_entries()[ecosystem]["schedule"]
-        for key, expected in REQUIRED_SCHEDULE.items():
-            assert schedule.get(key) == expected, (
-                f"{ecosystem} schedule must set {key}: {expected!r}, found {schedule.get(key)!r}"
-            )
-
-    def test_github_actions_updates_are_grouped(self):
-        groups = _dependabot_entries()["github-actions"]["groups"]
-        assert list(groups) == ["github-actions"], (
-            f"expected one github-actions group, found {list(groups)}"
-        )
-        group = groups["github-actions"]
-        assert group["applies-to"] == "version-updates"
-        assert group["patterns"] == ["*"]
-
-    def test_npm_uv_and_pip_groups_are_distinct(self):
-        groups = {
-            ecosystem: set(_dependabot_entries()[ecosystem].get("groups", {}))
-            for ecosystem in ("npm", "uv", "pip")
-        }
-        assert groups == {
-            "npm": {"npm-dependencies"},
-            "uv": {"uv-dependencies"},
-            "pip": {"dev-dependencies"},
-        }
-        assert len({next(iter(names)) for names in groups.values()}) == 3
-
-    @pytest.mark.parametrize(
-        ("ecosystem", "group_name"),
-        [
-            ("github-actions", "github-actions"),
-            ("npm", "npm-dependencies"),
-            ("uv", "uv-dependencies"),
-            ("pip", "dev-dependencies"),
-        ],
-    )
-    def test_each_group_covers_all_patterns(self, ecosystem: str, group_name: str):
-        group = _dependabot_entries()[ecosystem]["groups"][group_name]
-        assert group["patterns"] == ["*"]
-
-    def test_existing_assignees_and_labels_are_preserved(self):
-        entries = _dependabot_entries()
-        for ecosystem in REQUIRED_ECOSYSTEMS:
-            entry = entries[ecosystem]
-            assert entry["assignees"] == [ASSIGNEE], (
-                f"{ecosystem} must retain its assignee {ASSIGNEE!r}"
-            )
-            missing = [
-                label for label in REQUIRED_LABELS[ecosystem] if label not in entry["labels"]
-            ]
-            assert not missing, f"{ecosystem} must retain the labels {missing}"
+    def test_each_ecosystem_entry_has_the_reviewed_group(self, ecosystem: str):
+        """Structural lookup: each entry defines exactly its reviewed group."""
+        groups = _dependabot_entries()[ecosystem]["groups"]
+        assert list(groups) == [REQUIRED_GROUPS[ecosystem]]
 
 
 class TestPolicyRejectsInvalidInput:
@@ -474,73 +465,59 @@ class TestPolicyRejectsInvalidInput:
         )
         assert _action_violations(text, "negative.yml") == []
 
+    @pytest.mark.parametrize("ecosystem", REQUIRED_ECOSYSTEMS, ids=lambda value: value)
     @pytest.mark.parametrize(
-        ("ecosystem", "changes", "needle"),
+        ("key", "value"),
         [
-            (
-                "uv",
-                {"groups": {"uv-lock": {"applies-to": "version-updates", "patterns": ["*"]}}},
-                "must define a group named 'uv-dependencies'",
-            ),
-            ("uv", {"groups": {}}, "must define a group named 'uv-dependencies'"),
-            (
-                "uv",
-                {
-                    "schedule": {
-                        "interval": "daily",
-                        "day": "monday",
-                        "time": "06:00",
-                        "timezone": "Etc/UTC",
-                    }
-                },
-                "schedule must set interval",
-            ),
-            (
-                "uv",
-                {
-                    "schedule": {
-                        "interval": "weekly",
-                        "day": "friday",
-                        "time": "06:00",
-                        "timezone": "Etc/UTC",
-                    }
-                },
-                "schedule must set day",
-            ),
-            (
-                "uv",
-                {
-                    "schedule": {
-                        "interval": "weekly",
-                        "day": "monday",
-                        "time": "07:00",
-                        "timezone": "Etc/UTC",
-                    }
-                },
-                "schedule must set time",
-            ),
-            (
-                "uv",
-                {
-                    "schedule": {
-                        "interval": "weekly",
-                        "day": "monday",
-                        "time": "06:00",
-                        "timezone": "America/New_York",
-                    }
-                },
-                "schedule must set timezone",
-            ),
-            ("npm", {"package-ecosystem": "python"}, "missing update entries"),
+            ("interval", "daily"),
+            ("day", "friday"),
+            ("time", "07:00"),
+            ("timezone", "America/New_York"),
         ],
+        ids=lambda value: value,
     )
-    def test_dependabot_rejects_invalid_configuration(
-        self, ecosystem: str, changes: dict[str, object], needle: str
-    ):
-        violations = _dependabot_violations(_dependabot_text_with(ecosystem, **changes))
-        assert any(needle in violation for violation in violations), (
-            f"expected a violation mentioning {needle!r}, got {violations!r}"
+    def test_dependabot_rejects_wrong_schedule(self, ecosystem: str, key: str, value: str):
+        schedule = dict(REQUIRED_SCHEDULE, **{key: value})
+        violations = _dependabot_violations(_dependabot_text_with(ecosystem, schedule=schedule))
+        assert any(f"schedule must set {key}" in v for v in violations), violations
+
+    @pytest.mark.parametrize("ecosystem", REQUIRED_ECOSYSTEMS, ids=lambda value: value)
+    @pytest.mark.parametrize(
+        "mutation",
+        ["missing", "renamed", "wrong-applies-to", "wrong-pattern", "extra"],
+        ids=lambda value: value,
+    )
+    def test_dependabot_rejects_wrong_groups(self, ecosystem: str, mutation: str):
+        violations = _dependabot_violations(
+            _dependabot_text_with(ecosystem, **_group_change(ecosystem, mutation))
         )
+        needles = {
+            "missing": "must define a group named",
+            "renamed": "must define a group named",
+            "wrong-applies-to": "must set applies-to",
+            "wrong-pattern": "must pattern",
+            "extra": "has unexpected groups",
+        }
+        assert any(needles[mutation] in v for v in violations), violations
+
+    def test_dependabot_rejects_duplicate_ecosystem(self):
+        violations = _dependabot_violations(_dependabot_text_with_duplicate_ecosystem("pip"))
+        assert any("duplicate update entry for 'pip'" in v for v in violations), violations
+
+    def test_dependabot_rejects_unexpected_ecosystem(self):
+        violations = _dependabot_violations(_dependabot_text_with_extra_ecosystem("cargo"))
+        assert any("unexpected update entries for" in v for v in violations), violations
+
+    @pytest.mark.parametrize("ecosystem", REQUIRED_ECOSYSTEMS, ids=lambda value: value)
+    def test_dependabot_rejects_wrong_assignee(self, ecosystem: str):
+        violations = _dependabot_violations(_dependabot_text_with(ecosystem, assignees=[]))
+        assert any("must retain the assignee" in v for v in violations), violations
+
+    @pytest.mark.parametrize("ecosystem", REQUIRED_ECOSYSTEMS, ids=lambda value: value)
+    def test_dependabot_rejects_missing_label(self, ecosystem: str):
+        labels = list(REQUIRED_LABELS[ecosystem][1:])
+        violations = _dependabot_violations(_dependabot_text_with(ecosystem, labels=labels))
+        assert any("must retain the labels" in v for v in violations), violations
 
 
 class TestDependencyGuidance:
@@ -582,6 +559,10 @@ class TestDependencyGuidance:
             "section 13 must tell Dependabot uv PR authors to regenerate requirements-docs.txt"
         )
         assert "requirements-docs.txt" in section
+        assert "After merging a uv PR" not in section, (
+            "section 13 must require the regenerated requirements-docs.txt in the same PR, "
+            "not only after merge"
+        )
 
     def test_contributing_section_13_documents_the_action_allowlist_gate(self):
         section = _contributing_section_13()
