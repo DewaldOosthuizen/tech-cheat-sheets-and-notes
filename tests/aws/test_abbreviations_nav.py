@@ -161,31 +161,100 @@ class TestAbbreviationUnescaping:
         assert unescape_abbrev_text(raw) == expected
 
 
+class TestEscapedBackslashRuns:
+    """A pipe is a column delimiter only after an even run of backslashes."""
+
+    @pytest.mark.parametrize(
+        ("run", "expected_cells"),
+        [
+            (0, 3),
+            (1, 2),
+            (2, 3),
+            (3, 2),
+            (4, 3),
+        ],
+    )
+    def test_pipe_delimiter_parity(self, run: int, expected_cells: int) -> None:
+        line = "| A " + "\\" * run + "| B | C |"
+        assert len(_split_table_row(line)) == expected_cells
+
+    def test_double_backslash_before_pipe_is_a_delimiter(self) -> None:
+        cells = _split_table_row(r"| A \\| B | C |")
+        assert len(cells) == 3, cells
+        assert cells[0].endswith("\\"), cells
+        assert cells[1] == "B", cells
+
+    def test_triple_backslash_before_pipe_stays_in_cell(self) -> None:
+        cells = _split_table_row(r"| A \\\| B | C |")
+        assert len(cells) == 2, cells
+        assert "|" in cells[0], cells
+        assert cells[1] == "C", cells
+
+    def test_trailing_double_backslash_pipe_is_a_delimiter(self) -> None:
+        cells = _split_table_row("| A \\\\|")
+        assert cells == ["A \\\\"], cells
+
+    def test_parse_rejects_row_with_double_backslash_pipe(self) -> None:
+        text = (
+            "| Abbreviation | Definition |\n"
+            "| --- | --- |\n"
+            r"| EC2-Classic | A \\| B |"
+        )
+        with pytest.raises(ValueError, match="expected 2 cells"):
+            _parse_abbrev_rows(text)
+
+
 _SEPARATOR_CELL_RE = re.compile(r"^:?-+:?$")
 
 
+def _backslash_run_length(text: str, index: int) -> int:
+    """Return the number of consecutive backslashes immediately before ``index``.
+
+    Args:
+        text: The string to inspect.
+        index: The index immediately after the run to count.
+
+    Returns:
+        The number of consecutive backslashes ending at ``index - 1``, or ``0``
+        when the preceding character is not a backslash.
+    """
+    count = 0
+    position = index - 1
+    while position >= 0 and text[position] == "\\":
+        count += 1
+        position -= 1
+    return count
+
+
 def _is_escaped(text: str, index: int) -> bool:
-    """Return whether the character at ``index`` is preceded by a backslash.
+    """Return whether the character at ``index`` is escaped by a backslash.
+
+    A backslash escapes only the single character that follows it, so a
+    character is escaped only when an odd number of consecutive backslashes
+    precedes it. A pipe preceded by two backslashes is therefore a column
+    delimiter, while a pipe preceded by three is literal text inside a cell.
 
     Args:
         text: The string to inspect.
         index: The index of the character to test.
 
     Returns:
-        ``True`` when the character at ``index`` is preceded by a backslash,
-        else ``False``.
+        ``True`` when the character at ``index`` is preceded by an odd run of
+        backslashes, else ``False``.
     """
-    return index > 0 and text[index - 1] == "\\"
+    if index <= 0:
+        return False
+    return _backslash_run_length(text, index) % 2 == 1
 
 
 def _split_table_row(line: str) -> list[str]:
     """Split a Markdown table row on unescaped pipes.
 
-    A pipe preceded by a backslash is treated as literal text inside a cell
-    rather than a column separator, and is unescaped in the returned cell.
-    Leading and trailing pipes are delimiters only when they are unescaped, so
-    a row that omits its closing delimiter keeps a trailing escaped pipe in its
-    last cell.
+    A pipe preceded by an odd run of backslashes is literal text inside a cell
+    and is unescaped to ``|``; a pipe preceded by an even run (including no
+    backslash at all) is a column delimiter. Leading and trailing pipes are
+    delimiters only when they are unescaped, so a row that omits its closing
+    delimiter keeps a trailing escaped pipe in its last cell.
 
     Args:
         line: One line from a Markdown table.
@@ -198,8 +267,15 @@ def _split_table_row(line: str) -> list[str]:
         stripped = stripped[1:]
     if stripped.endswith("|") and not _is_escaped(stripped, len(stripped) - 1):
         stripped = stripped[:-1]
-    cells = re.split(r"(?<!\\)\|", stripped)
-    return [cell.replace("\\|", "|").strip() for cell in cells]
+
+    cells: list[str] = []
+    start = 0
+    for index, char in enumerate(stripped):
+        if char == "|" and not _is_escaped(stripped, index):
+            cells.append(stripped[start:index].replace("\\|", "|").strip())
+            start = index + 1
+    cells.append(stripped[start:].replace("\\|", "|").strip())
+    return cells
 
 
 def _find_abbrev_table(text: str) -> tuple[int, list[str], list[str]]:
@@ -238,9 +314,10 @@ def _parse_abbrev_rows(text: str) -> list[tuple[str, str]]:
     The table is located by its header row, so unrelated pipe-delimited prose
     outside the table is ignored. Rows inside the table are validated: any line
     starting with ``|`` that does not produce exactly two cells raises
-    ``ValueError`` instead of being silently dropped. Escaped pipes (``\\|``)
-    stay inside their cell, and alignment separators (``:---``, ``---:``,
-    ``:---:``) are recognised.
+    ``ValueError`` instead of being silently dropped. A pipe preceded by an odd
+    run of backslashes is escaped and stays inside its cell; a pipe preceded
+    by an even run (including no backslash) is a column delimiter. Alignment
+    separators (``:---``, ``---:``, ``:---:``) are recognised.
 
     Args:
         text: The contents of the AWS abbreviations Markdown file.
