@@ -362,15 +362,15 @@ Import shared constants and helpers such as `REPO_ROOT`, `SNIPPET_BASE`, and
 modules. Suite-wide bootstrap logic that multiple test modules depend on, such
 as the `validate_mermaid` import-path setup, also belongs there.
 
-Mermaid validation tests in `tests/test_mermaid_validation.py` define no shared
-mutable state: every test gets fresh per-test resources (`tmp_path`, `capsys`,
-`monkeypatch`). If a test class ever needs shared setup, declare it explicitly
-with `@pytest.fixture(scope="class")` so its lifetime is the class rather than
-the test, and keep module-level names read-only constants. Never attach
-function-scoped setup to class-level state — that is the accidental sharing this
-convention exists to prevent. `tests/conftest.py` deliberately defines no
-fixture of its own: a conftest-wide fixture would apply to every test module
-and is not a Mermaid-validation lifecycle.
+Mermaid validation tests in `tests/test_mermaid_validation.py` do not rely on
+implicit shared setup: every test gets fresh per-test resources (`tmp_path`,
+`capsys`, `monkeypatch`). If a test class ever needs shared setup, declare it
+explicitly with `@pytest.fixture(scope="class")` so its lifetime is the class
+rather than the test, and keep module-level names read-only constants. Never
+attach function-scoped setup to class-level state — that is the accidental
+sharing this convention exists to prevent. `tests/conftest.py` deliberately
+defines no fixture of its own: a conftest-wide fixture would apply to every
+test module and is not a Mermaid-validation lifecycle.
 
 ### Section Snippet Files
 

@@ -2951,80 +2951,76 @@ class TestRunContinuesAfterUnusableInput:
 
 
 class TestClassLifecycleScope:
-    """Pins the documented class-scoped lifecycle convention (AC-1, AC-2)."""
+    """Pins the documented class-scoped lifecycle convention (AC-1, AC-2).
+
+    AC-2 is demonstrated with a real class-scoped fixture that two tests share:
+    a function-scoped fixture would hand each test its own list, so the second
+    test would not see what the first wrote.
+    """
 
     @pytest.fixture(scope="class")
-    def class_setup_ran(self):
-        """Class-scoped setup hook for this class.
+    @classmethod
+    def shared_state(cls):
+        """Per-class setup shared by every test in this class.
 
-        Declared so the lifecycle intent is explicit; the checks below prove
-        that class scope runs setup once for the class rather than once per
-        test, so no shared state is created accidentally.
+        Created once when the class is set up and passed to both tests below.
+        A function-scoped fixture would create a new list per test, so the
+        assertion in the second test would fail.
         """
-        return None
+        return []
 
-    def test_class_scoped_setup_runs_once_per_class(self, tmp_path):
-        """A class-scoped fixture is shared by every test in its class.
+    def test_first_test_writes_the_shared_state(self, shared_state):
+        shared_state.append("written by the first test")
 
-        The probe has three tests in one class and one class-scoped fixture
-        that appends to a counter. Function scope would make the second and
-        third tests observe 2 and 3, so they would fail.
-        """
-        # Imported locally: this module keeps a single top-level import block
-        # that the shared-infrastructure test pins.
-        import sys
-
-        probe_dir = tmp_path / "probe"
-        probe_dir.mkdir()
-        probe_file = probe_dir / "test_probe_class_scope.py"
-        probe_file.write_text(
-            """\
-import pytest
-
-
-COUNTER = []
-
-
-class TestProbeClass:
-    @pytest.fixture(scope="class")
-    def counter(self):
-        COUNTER.append(1)
-        return COUNTER
-
-    def test_first_sees_one(self, counter):
-        assert len(counter) == 1
-
-    def test_second_sees_one(self, counter):
-        assert len(counter) == 1
-
-    def test_third_sees_one(self, counter):
-        assert len(counter) == 1
-""",
-            encoding="utf-8",
-        )
-
-        result = subprocess.run(
-            [sys.executable, "-m", "pytest", str(probe_file), "-q", "-p", "no:cacheprovider"],
-            cwd=probe_dir,
-            capture_output=True,
-            text=True,
-        )
-
-        assert result.returncode == 0, result.stdout + result.stderr
+    def test_second_test_sees_the_first_test_writes(self, shared_state):
+        assert shared_state == ["written by the first test"]
 
     def test_no_mutable_module_or_class_level_state(self):
         """AC-1: module- and class-level names are immutable constants.
 
         Mutable containers bound at module or class scope would be shared
-        across tests. In-function mutation is out of scope: every test gets
-        fresh locals, so it cannot leak between tests.
+        across tests.  In-function values are out of scope: every test gets
+        fresh locals, and setup that genuinely needs to be shared is declared
+        with a class-scoped fixture such as ``shared_state`` above.
         """
         source = Path(__file__).read_text(encoding="utf-8")
         tree = ast.parse(source)
-        containers = (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)
 
-        def mutable_scope_assignments(module_tree: ast.AST) -> list[str]:
-            offenders: list[str] = []
+        mutable_containers = (
+            ast.List,
+            ast.Dict,
+            ast.Set,
+            ast.ListComp,
+            ast.DictComp,
+            ast.SetComp,
+        )
+        mutable_factories = frozenset(
+            {"dict", "set", "list", "defaultdict", "OrderedDict", "Counter"}
+        )
+
+        def is_mutable_value(value: ast.expr) -> bool:
+            if isinstance(value, ast.Tuple):
+                # A tuple of mutable containers still shares mutable state.
+                return any(is_mutable_value(element) for element in value.elts)
+            if isinstance(value, mutable_containers):
+                return True
+            if isinstance(value, ast.Call):
+                func = value.func
+                name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+                return name in mutable_factories
+            return False
+
+        def assigned_names(targets: list[ast.expr]) -> list[str]:
+            names: list[str] = []
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    names.append(target.id)
+                elif isinstance(target, (ast.Tuple, ast.List)):
+                    names.extend(assigned_names(target.elts))
+            return names
+
+        def mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
+            found: list[str] = []
 
             def check_scope(body: list[ast.stmt]) -> None:
                 for statement in body:
@@ -3034,27 +3030,47 @@ class TestProbeClass:
                         value, targets = statement.value, [statement.target]
                     else:
                         continue
-                    if not isinstance(value, containers):
-                        continue
-                    offenders.extend(
-                        target.id for target in targets if isinstance(target, ast.Name)
-                    )
+                    if is_mutable_value(value):
+                        found.extend(assigned_names(targets))
+
+                # Nested blocks bind names in this scope too: an assignment
+                # inside an if/try/for/with at module or class level is
+                # visible to every test just like a top-level one.
+                for statement in body:
+                    if isinstance(statement, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+                        check_scope(statement.body)
+                        check_scope(statement.orelse)
+                    elif isinstance(statement, ast.Try):
+                        check_scope(statement.body)
+                        check_scope(statement.orelse)
+                        check_scope(statement.finalbody)
+                        for handler in statement.handlers:
+                            check_scope(handler.body)
+                    elif isinstance(statement, (ast.With, ast.AsyncWith)):
+                        check_scope(statement.body)
 
             check_scope(module_tree.body)
             for node in ast.walk(module_tree):
                 if isinstance(node, ast.ClassDef):
                     check_scope(node.body)
-            return offenders
+            return list(dict.fromkeys(found))
 
         assert mutable_scope_assignments(tree) == [], (
             "mutable container bound at module or class scope; "
             "module-level names are read-only constants"
         )
 
-        # Negative self-check: the guard must fire on a deliberately mutated
-        # copy, otherwise the assertion above could pass without checking.
-        module_level = source + "\n_SENTINEL_MUTABLE = []\n"
-        assert mutable_scope_assignments(ast.parse(module_level)) == ["_SENTINEL_MUTABLE"]
-
-        class_level = source + "\nclass _SentinelMutable:\n    TABLE = {}\n"
-        assert mutable_scope_assignments(ast.parse(class_level)) == ["TABLE"]
+        # Negative self-checks: the guard must fire on each deliberately
+        # mutated copy, otherwise the assertion above could pass without
+        # checking.  Each case is appended to a fresh copy of the source so
+        # the checks stay independent.
+        cases = {
+            "list literal": ("\n_SENTINEL_LIST = []\n", "_SENTINEL_LIST"),
+            "dict literal": ("\nclass _SentinelMutable:\n    TABLE = {}\n", "TABLE"),
+            "factory call": ("\n_FACTORY_MUTABLE = dict()\n", "_FACTORY_MUTABLE"),
+            "unpacked assignment": ("\nA, B = [], []\n", "A"),
+            "nested in if": ("\nif True:\n    NESTED_MUTABLE = set()\n", "NESTED_MUTABLE"),
+        }
+        for label, (suffix, expected) in cases.items():
+            offenders = mutable_scope_assignments(ast.parse(source + suffix))
+            assert expected in offenders, f"guard did not flag {label} ({expected!r})"
