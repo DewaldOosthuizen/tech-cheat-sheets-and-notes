@@ -20,7 +20,7 @@ import threading
 import types
 import uuid
 from collections import ChainMap, Counter, OrderedDict, UserDict, UserList, defaultdict, deque
-from collections.abc import Iterator, Mapping, MutableMapping, MutableSequence, MutableSet
+from collections.abc import Callable, Iterator, Mapping, MutableMapping, MutableSequence, MutableSet
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
@@ -3003,15 +3003,27 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
                 if alias.name in mutable_factories:
                     factory_aliases[alias.asname or alias.name] = alias.name
 
-    # Helpers defined in this module that hand back a mutable container:
-    # ``_MUTABLE = build_dict()`` is just as shared as ``_MUTABLE = {}``.
+    # Qualified names of helpers that hand back a mutable container.  The key
+    # includes the class scope, so a class-local helper cannot inherit a
+    # module-level helper's mutability: ``_make()`` inside class C binds
+    # C._make, not the module-level _make.
     mutable_returning_functions: set[str] = set()
+    # Attribute callees (``helper.make_list()``) cannot be resolved to a
+    # binding scope, so they keep a flat name set as a conservative default.
+    mutable_returning_attributes: set[str] = set()
+    # Function and class names bound in each module/class scope; a local
+    # definition shadows an outer one of the same name.
+    scope_functions: dict[str, set[str]] = {"": set()}
+
+    def qualify(name: str, qualifier: str) -> str:
+        """Return *name* qualified by *qualifier* (``""`` for the module)."""
+        return f"{qualifier}.{name}" if qualifier else name
 
     def default_expressions(args: ast.arguments) -> list[ast.expr]:
         """Return *args* defaults, dropping the ``None`` keyword-only slots."""
         return [default for default in (*args.defaults, *args.kw_defaults) if default is not None]
 
-    def default_has_mutable_default(value: ast.expr) -> bool:
+    def default_has_mutable_default(value: ast.expr, qualifier: str) -> bool:
         """True when *value* (a lambda or function) binds a mutable default.
 
         Defaults are evaluated once when the callable is created, so a mutable
@@ -3020,10 +3032,12 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
         both the AST guard and a scan that only looks at values.
         """
         if isinstance(value, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef)):
-            return any(is_mutable_value(default) for default in default_expressions(value.args))
+            return any(
+                is_mutable_value(default, qualifier) for default in default_expressions(value.args)
+            )
         return False
 
-    def shared_value(value: ast.expr) -> bool:
+    def shared_value(value: ast.expr, qualifier: str) -> bool:
         """True when evaluating *value* in the enclosing scope creates shared state.
 
         Immutable containers still count when they hold mutable state or a
@@ -3031,9 +3045,9 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
         :func:`default_has_mutable_default` as well.  Without that,
         ``_T = (lambda acc=[]: acc,)`` would escape the guard.
         """
-        return is_mutable_value(value) or default_has_mutable_default(value)
+        return is_mutable_value(value, qualifier) or default_has_mutable_default(value, qualifier)
 
-    def is_mutable_value(value: ast.expr) -> bool:
+    def is_mutable_value(value: ast.expr, qualifier: str) -> bool:
         """True when *value* provably binds a mutable container here.
 
         Attribute and subscript reads are deliberately not classified:
@@ -3048,18 +3062,25 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
         if isinstance(value, ast.Tuple):
             # A tuple of mutable containers still shares mutable state, and
             # an element can itself be a callable with a mutable default.
-            return any(shared_value(element) for element in value.elts)
+            return any(shared_value(element, qualifier) for element in value.elts)
         if isinstance(value, mutable_containers):
             return True
         if isinstance(value, ast.Starred):
-            return is_mutable_value(value.value)
+            return is_mutable_value(value.value, qualifier)
         if isinstance(value, ast.Call):
             func = value.func
             if isinstance(func, ast.Name):
                 name = factory_aliases.get(func.id, func.id)
-            else:
-                name = getattr(func, "attr", None)
-            return name in mutable_factories or name in mutable_returning_functions
+                if name in mutable_factories:
+                    return True
+                # Resolve the callee in the current scope: a class-local
+                # definition shadows a module-level one, so it must not
+                # inherit the module helper's mutability.
+                if name in scope_functions.get(qualifier, set()):
+                    return qualify(name, qualifier) in mutable_returning_functions
+                return name in mutable_returning_functions
+            name = getattr(func, "attr", None)
+            return name in mutable_factories or name in mutable_returning_attributes
         return False
 
     def direct_return_values(
@@ -3085,11 +3106,46 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
             stack.extend(ast.iter_child_nodes(node))
         return values
 
-    for node in ast.walk(module_tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
-            is_mutable_value(value) for value in direct_return_values(node)
-        ):
-            mutable_returning_functions.add(node.name)
+    def register_functions(body: list[ast.stmt], qualifier: str) -> None:
+        """Record mutable-returning helpers and the names bound in *body*.
+
+        Only module and class scopes are recorded: function bodies bind
+        locals and are not scanned, and a class body does not close over an
+        enclosing class, so nested classes resolve outward to the module.
+        Names are recorded before any mutability is marked so a helper defined
+        later in the same scope still resolves to that scope, not the module.
+        """
+        bindings = scope_functions.setdefault(qualifier, set())
+        functions: list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]] = []
+        classes: list[tuple[str, list[ast.stmt]]] = []
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                bindings.add(node.name)
+                functions.append((node.name, node))
+            elif isinstance(node, ast.ClassDef):
+                bindings.add(node.name)
+                classes.append((node.name, node.body))
+
+        for name, class_body in classes:
+            register_functions(class_body, qualify(name, qualifier))
+
+        pending = [(qualify(name, qualifier), name, function) for name, function in functions]
+        # Fixpoint: a helper that returns the result of another helper is
+        # mutable only once that helper is known, regardless of definition
+        # order within the scope.
+        while True:
+            changed = False
+            for key, name, function in pending:
+                if key in mutable_returning_functions:
+                    continue
+                if any(
+                    is_mutable_value(value, qualifier) for value in direct_return_values(function)
+                ):
+                    mutable_returning_functions.add(key)
+                    mutable_returning_attributes.add(name)
+                    changed = True
+            if not changed:
+                return
 
     def assigned_names(targets: list[ast.expr]) -> list[str]:
         names: list[str] = []
@@ -3109,7 +3165,7 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
                 names.append(ast.unparse(target))
         return names
 
-    def mutable_names_for_one(value: ast.expr, target: ast.expr) -> list[str]:
+    def mutable_names_for_one(value: ast.expr, target: ast.expr, qualifier: str) -> list[str]:
         """Names in *target* bound to mutable state by *value*.
 
         Literal unpacking is correlated positionally, so ``A, B = 1, []``
@@ -3119,12 +3175,12 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
         reachable through it.
         """
         if isinstance(target, ast.Name):
-            return [target.id] if shared_value(value) else []
+            return [target.id] if shared_value(value, qualifier) else []
         if isinstance(target, (ast.Tuple, ast.List)):
             if isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(target.elts):
                 names: list[str] = []
                 for element, element_target in zip(value.elts, target.elts, strict=True):
-                    names.extend(mutable_names_for_one(element, element_target))
+                    names.extend(mutable_names_for_one(element, element_target, qualifier))
                 return names
             # Unknown arity (call result) or a non-literal value: report the
             # whole target, which stays conservative.
@@ -3134,9 +3190,9 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
             return assigned_names([target])
         # Attribute/subscript targets rebind shared state when the value is
         # mutable; a tuple/list target already handled the literal case above.
-        return [ast.unparse(target)] if shared_value(value) else []
+        return [ast.unparse(target)] if shared_value(value, qualifier) else []
 
-    def mutable_names_for(value: ast.expr, targets: list[ast.expr]) -> list[str]:
+    def mutable_names_for(value: ast.expr, targets: list[ast.expr], qualifier: str) -> list[str]:
         """Names in *targets* bound to mutable state by *value*.
 
         Literal tuple/list targets are correlated with the value elements so
@@ -3145,10 +3201,10 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
         """
         names: list[str] = []
         for target in targets:
-            names.extend(mutable_names_for_one(value, target))
+            names.extend(mutable_names_for_one(value, target, qualifier))
         return names
 
-    def collect_named_exprs(node: ast.AST) -> None:
+    def collect_named_exprs(node: ast.AST, qualifier: str) -> None:
         # Walrus assignments bind in the enclosing scope, so they
         # count like an ordinary assignment.  Descend without entering
         # nested function/class bodies: those names are local.
@@ -3160,8 +3216,8 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
                 (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
             ):
                 continue
-            if isinstance(current, ast.NamedExpr) and is_mutable_value(current.value):
-                found.append(current.target.id)
+            if isinstance(current, ast.NamedExpr) and is_mutable_value(current.value, qualifier):
+                found.append(qualify(current.target.id, qualifier))
             stack.extend(ast.iter_child_nodes(current))
 
     # Dict iteration methods mapped to the element sequences they yield.
@@ -3173,7 +3229,7 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
         "values": (False, True),
     }
 
-    def iterable_binds_mutable(value: ast.expr) -> bool:
+    def iterable_binds_mutable(value: ast.expr, qualifier: str) -> bool:
         """Whether a ``for`` target bound by *value* may be mutable."""
         if isinstance(value, ast.Call):
             func = value.func
@@ -3189,20 +3245,24 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
                     return False
                 keys, values = dict_iteration_sequences[func.attr]
                 key_mutable = any(
-                    shared_value(element) for element in receiver.keys if element is not None
+                    shared_value(element, qualifier)
+                    for element in receiver.keys
+                    if element is not None
                 )
-                value_mutable = any(shared_value(element) for element in receiver.values)
+                value_mutable = any(shared_value(element, qualifier) for element in receiver.values)
                 return (keys and key_mutable) or (values and value_mutable)
-            return shared_value(value)
+            return shared_value(value, qualifier)
         if isinstance(value, (ast.Tuple, ast.List, ast.Set)):
-            return any(shared_value(element) for element in value.elts)
+            return any(shared_value(element, qualifier) for element in value.elts)
         if isinstance(value, ast.Dict):
             # Iterating a dict yields its keys only, so a mutable value does
             # not make the bound key mutable.
-            return any(shared_value(element) for element in value.keys if element is not None)
+            return any(
+                shared_value(element, qualifier) for element in value.keys if element is not None
+            )
         return False
 
-    def check_scope(body: list[ast.stmt]) -> None:
+    def check_scope(body: list[ast.stmt], qualifier: str = "") -> None:
         for statement in body:
             value: ast.expr | None = None
             targets: list[ast.expr] = []
@@ -3221,21 +3281,21 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
                 # or class-level assignment.  A lambda default is a
                 # callable evaluated once too, so its defaults count.
                 defaults = default_expressions(statement.args)
-                if any(shared_value(default) for default in defaults):
-                    found.append(statement.name)
+                if any(shared_value(default, qualifier) for default in defaults):
+                    found.append(qualify(statement.name, qualifier))
                 continue
             elif isinstance(statement, (ast.For, ast.AsyncFor)):
                 # A for loop binds its target in the enclosing scope;
                 # only flag it when the iterable really yields mutable
                 # containers, not e.g. ``for x in [1, 2]``.
-                if iterable_binds_mutable(statement.iter):
+                if iterable_binds_mutable(statement.iter, qualifier):
                     found.extend(assigned_names([statement.target]))
                 continue
             else:
                 value = None
 
             if value is not None and (
-                shared_value(value)
+                shared_value(value, qualifier)
                 or (
                     # A tuple/list target bound by a non-sequence value (for
                     # example a call) has statically unknown arity: report
@@ -3247,37 +3307,42 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
                 # ``pytestmark`` is a list of marks injected by pytest
                 # on test classes; it is not shared test state.
                 found.extend(
-                    name for name in mutable_names_for(value, targets) if name != "pytestmark"
+                    name
+                    for name in mutable_names_for(value, targets, qualifier)
+                    if name != "pytestmark"
                 )
 
             if not isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                collect_named_exprs(statement)
+                collect_named_exprs(statement, qualifier)
 
         # Nested blocks bind names in this scope too: an assignment
         # inside an if/try/for/with/match at module or class level is
         # visible to every test just like a top-level one.
         for statement in body:
             if isinstance(statement, (ast.If, ast.For, ast.AsyncFor, ast.While)):
-                check_scope(statement.body)
-                check_scope(statement.orelse)
+                check_scope(statement.body, qualifier)
+                check_scope(statement.orelse, qualifier)
             elif isinstance(statement, (ast.Try, ast.TryStar)):
-                check_scope(statement.body)
-                check_scope(statement.orelse)
-                check_scope(statement.finalbody)
+                check_scope(statement.body, qualifier)
+                check_scope(statement.orelse, qualifier)
+                check_scope(statement.finalbody, qualifier)
                 for handler in statement.handlers:
-                    check_scope(handler.body)
+                    check_scope(handler.body, qualifier)
             elif isinstance(statement, (ast.With, ast.AsyncWith)):
-                check_scope(statement.body)
+                check_scope(statement.body, qualifier)
             elif isinstance(statement, ast.Match):
                 for case in statement.cases:
-                    check_scope(case.body)
+                    check_scope(case.body, qualifier)
                     if case.guard is not None:
-                        collect_named_exprs(case.guard)
+                        collect_named_exprs(case.guard, qualifier)
 
-    check_scope(module_tree.body)
+    register_functions(module_tree.body, "")
+    check_scope(module_tree.body, "")
 
-    def class_defs_in_scope(body: list[ast.stmt]) -> list[ast.ClassDef]:
-        """Class definitions bound in the scope of *body*.
+    def class_defs_in_scope(
+        body: list[ast.stmt], qualifier: str = ""
+    ) -> list[tuple[ast.ClassDef, str]]:
+        """Class definitions bound in the scope of *body*, with qualnames.
 
         Functions and lambdas are skipped wholesale: a class defined
         inside one is local to that call, not shared module/class
@@ -3285,21 +3350,22 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
         bodies still bind names in the enclosing scope, and nested
         classes are class-level names too.
         """
-        classes: list[ast.ClassDef] = []
-        stack: list[ast.AST] = list(body)
+        classes: list[tuple[ast.ClassDef, str]] = []
+        stack: list[tuple[ast.AST, str]] = [(node, qualifier) for node in body]
         while stack:
-            node = stack.pop()
+            node, scope = stack.pop()
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
                 continue
             if isinstance(node, ast.ClassDef):
-                classes.append(node)
-                stack.extend(ast.iter_child_nodes(node))
+                class_qualifier = qualify(node.name, scope)
+                classes.append((node, class_qualifier))
+                stack.extend((child, class_qualifier) for child in ast.iter_child_nodes(node))
                 continue
-            stack.extend(ast.iter_child_nodes(node))
+            stack.extend((child, scope) for child in ast.iter_child_nodes(node))
         return classes
 
-    for class_node in class_defs_in_scope(module_tree.body):
-        check_scope(class_node.body)
+    for class_node, class_qualifier in class_defs_in_scope(module_tree.body):
+        check_scope(class_node.body, class_qualifier)
     return list(dict.fromkeys(found))
 
 
@@ -3431,6 +3497,19 @@ class TestProbeClass:
                 "\ndef make_list():\n    return list()\n_HELPER_LIST = make_list()\n",
                 "_HELPER_LIST",
             ),
+            "class falls back to a module-level helper": (
+                "\n"
+                "def _build_dict():\n"
+                "    return {}\n"
+                "\n"
+                "class _UsesModuleHelper:\n"
+                "    X = _build_dict()\n",
+                "X",
+            ),
+            "class-local helper returning a mutable": (
+                "\nclass _LocalBuilder:\n    def _make():\n        return {}\n    X = _make()\n",
+                "X",
+            ),
             "attribute target": ("\nOBJ.attr = []\n", "OBJ.attr"),
             "subscript target": ("\nDICT['k'] = []\n", "DICT['k']"),
             "augmented assignment": ("\n_X += []\n", "_X"),
@@ -3557,6 +3636,29 @@ class TestProbeClass:
                 "    return None\n"
                 "\n_IMMUTABLE_HELPER = _outer()\n",
                 "_IMMUTABLE_HELPER",
+            ),
+            "class-local helper shadows a mutable module helper": (
+                "\n"
+                "def _make():\n"
+                "    return {}\n"
+                "\n"
+                "class _Shadow:\n"
+                "    def _make(self):\n"
+                "        return None\n"
+                "    X = _make()\n",
+                "X",
+            ),
+            "nested class-local helper shadows a module helper": (
+                "\n"
+                "def _make():\n"
+                "    return {}\n"
+                "\n"
+                "class _Outer:\n"
+                "    class _Inner:\n"
+                "        def _make(self):\n"
+                "            return None\n"
+                "        X = _make()\n",
+                "X",
             ),
             "class nested in a function is local": (
                 "\ndef _make():\n    class _Local:\n        LOCAL_TABLE = {}\n    return _Local\n",
@@ -3709,48 +3811,106 @@ class TestProbeClass:
                 and getattr(value, "__module__", None) == __name__
             )
 
-        def iter_nested_values(value: object, seen: set[int] | None = None) -> Iterator[object]:
-            """Yield *value* and every element nested inside containers.
+        def format_module_global_path(path: tuple[str, ...]) -> str:
+            """Format a module-global path with the root name quoted."""
+            return repr(path[0]) + "".join(f".{part}" for part in path[1:])
+
+        def format_class_path(path: tuple[str, ...]) -> str:
+            """Format a class path as ``Class.attr``."""
+            return ".".join(path)
+
+        def iter_nested_values(
+            value: object,
+            path: tuple[str, ...] = (),
+            seen: set[int] | None = None,
+        ) -> Iterator[tuple[object, tuple[str, ...]]]:
+            """Yield (value, path) for *value* and everything nested inside it.
 
             A tuple is immutable but can hold mutable state or a callable
             with a mutable default, so the walk descends into it instead of
-            judging the tuple itself.  ``seen`` breaks self-referential
-            containers.
+            judging the tuple itself.  Instances of classes defined in this
+            test module are descended too: an instance is not a container,
+            but the state it holds is shared with every test that sees it,
+            and an attribute may itself be an instance holding a mutable
+            container.  ``seen`` breaks cycles through containers and
+            objects.
             """
             if seen is None:
                 seen = set()
             if id(value) in seen:
                 return
             seen.add(id(value))
-            yield value
+            yield value, path
+            children: list[tuple[str, object]] = []
             if isinstance(value, dict):
-                children: list[object] = [*value.keys(), *value.values()]
+                children = [(f"<key {key!r}>", key) for key in value] + [
+                    (f"<key {key!r}>", item) for key, item in value.items()
+                ]
             elif isinstance(value, (tuple, list, set, frozenset)):
-                children = list(value)
-            else:
-                return
-            for child in children:
-                yield from iter_nested_values(child, seen)
+                children = [(str(index), child) for index, child in enumerate(value)]
+            elif is_module_level_instance(value):
+                # Walk the instance's own state (attributes and slots) and
+                # any non-descriptor class attributes it inherits, so an
+                # instance nested in a class attribute is still followed.
+                # Methods and descriptors are skipped: they are class
+                # definitions, not per-instance state, and are scanned
+                # through the class itself.
+                children_map: dict[str, object] = {}
+                for attribute, attribute_value in iter_instance_attributes(value):
+                    if not attribute.startswith("__"):
+                        children_map[attribute] = attribute_value
+                for klass in type(value).__mro__:
+                    for attribute, attribute_value in vars(klass).items():
+                        if attribute.startswith("__") or attribute in children_map:
+                            continue
+                        if isinstance(
+                            attribute_value,
+                            (
+                                types.FunctionType,
+                                types.MethodType,
+                                classmethod,
+                                staticmethod,
+                                property,
+                                types.MemberDescriptorType,
+                                types.GetSetDescriptorType,
+                            ),
+                        ):
+                            continue
+                        children_map[attribute] = attribute_value
+                children = list(children_map.items())
+            for child_path, child in children:
+                yield from iter_nested_values(child, (*path, child_path), seen)
 
-        def nested_state_offenders(value: object) -> list[str]:
-            """Describe mutable state or shared defaults hidden in *value*."""
+        def nested_state_offenders(
+            value: object,
+            path: tuple[str, ...],
+            format_path: Callable[[tuple[str, ...]], str],
+        ) -> list[str]:
+            """Describe mutable state or shared defaults hidden in *value*.
+
+            *path* is the dotted path of *value* within its binding and
+            *format_path* renders it for messages.  Nested instances append
+            their attribute names, so a two-level object graph is reported
+            by the path that actually reaches the mutable state.
+            """
             found: list[str] = []
-            for nested in iter_nested_values(value):
+            for nested, nested_path in iter_nested_values(value, path):
+                location = format_path(nested_path)
                 if is_mutable_runtime_value(nested):
-                    found.append("holds a mutable container")
+                    found.append(f"{location} holds a mutable container")
                 elif isinstance(nested, types.FunctionType) and has_shared_state(nested):
-                    found.append("binds a callable with a mutable default or closure")
+                    found.append(f"{location} binds a callable with a mutable default or closure")
             return found
 
         def module_global_offenders(namespace: Mapping[str, object]) -> list[str]:
             """Report mutable bindings in *namespace*.
 
-            Containers and callables are walked, and so are the attributes of
-            module-level object instances: an instance is not a container
-            itself, but the state it holds is shared with every test that
-            sees it.  ``pytestmark`` is exempt: pytest injects it on modules
-            and test classes to carry marks, and it holds marks, not shared
-            mutable state.
+            Containers, callables and the attributes of module-level object
+            instances are walked, including instances nested inside those
+            attributes: an instance is not a container itself, but the state
+            it holds is shared with every test that sees it.  ``pytestmark``
+            is exempt: pytest injects it on modules and test classes to
+            carry marks, and it holds marks, not shared mutable state.
             """
             found: list[str] = []
             for name, value in namespace.items():
@@ -3759,16 +3919,9 @@ class TestProbeClass:
                 if name == "pytestmark":
                     continue
                 found.extend(
-                    f"module global {name!r} {message}" for message in nested_state_offenders(value)
+                    f"module global {message}"
+                    for message in nested_state_offenders(value, (name,), format_module_global_path)
                 )
-                if is_module_level_instance(value):
-                    for attribute, attribute_value in iter_instance_attributes(value):
-                        if attribute.startswith("__"):
-                            continue
-                        found.extend(
-                            f"module global {name!r}.{attribute} {message}"
-                            for message in nested_state_offenders(attribute_value)
-                        )
             return found
 
         def collect_user_functions(
@@ -3791,10 +3944,12 @@ class TestProbeClass:
             """Report mutable attributes bound on classes in *namespace*.
 
             Scans module-level classes and classes nested inside them, so a
-            mutable attribute hidden on a nested class is still reported.
-            Private attributes and the ``pytestmark`` injected by pytest on
-            test classes are skipped; everything else is checked with the
-            same nested-state walk used for globals and instances.
+            mutable attribute hidden on a nested class or behind an instance
+            attribute is still reported.  Private attributes and the
+            ``pytestmark`` injected by pytest on test classes are skipped;
+            everything else is checked with the same nested-state walk used
+            for globals and instances, including instances nested inside
+            class attributes.
             """
             found: list[str] = []
 
@@ -3802,9 +3957,12 @@ class TestProbeClass:
                 for attribute, attribute_value in vars(cls).items():
                     if attribute.startswith("__") or attribute == "pytestmark":
                         continue
+                    path = (class_name, attribute)
                     found.extend(
-                        f"class {class_name}.{attribute} {message}"
-                        for message in nested_state_offenders(attribute_value)
+                        f"class {message}"
+                        for message in nested_state_offenders(
+                            attribute_value, path, format_class_path
+                        )
                     )
                 for nested_name, nested_value in vars(cls).items():
                     if isinstance(nested_value, type) and nested_value.__module__ == __name__:
@@ -3958,21 +4116,64 @@ class TestProbeClass:
             "class _OUTER.NESTED.INNER holds a mutable container",
         ], "runtime class scan missed a mutable class attribute"
 
+        # Self-check: the walk must recurse into instances nested in other
+        # instances and in class attributes, not just one level, and must not
+        # over-flag an immutable nested instance.  The holders are built at
+        # runtime so this test source carries no module-level instance.
+        _NestedHolder = type(
+            "_NestedHolder",
+            (),
+            {"__module__": __name__, "__init__": lambda self: setattr(self, "state", [])},
+        )
+        _NestedWrapper = type(
+            "_NestedWrapper",
+            (),
+            {
+                "__module__": __name__,
+                "__init__": lambda self: setattr(self, "inner", _NestedHolder()),
+            },
+        )
+        _ClassAttrWrapper = type(
+            "_ClassAttrWrapper",
+            (),
+            {"__module__": __name__, "inner": _NestedHolder()},
+        )
+        _ImmutableWrapper = type(
+            "_ImmutableWrapper",
+            (),
+            {"__module__": __name__, "inner": _ImmutableStateHolder()},
+        )
+        assert module_global_offenders({"_WRAPPER": _NestedWrapper()}) == [
+            "module global '_WRAPPER'.inner.state holds a mutable container"
+        ], "runtime scan did not recurse into a nested instance attribute"
+        assert module_global_offenders({"_CLASS_ATTR_WRAPPER": _ClassAttrWrapper()}) == [
+            "module global '_CLASS_ATTR_WRAPPER'.inner.state holds a mutable container"
+        ], "runtime scan did not recurse into a class attribute nested in an instance"
+        assert module_global_offenders({"_IMMUTABLE_WRAPPER": _ImmutableWrapper()}) == [], (
+            "runtime scan over-flagged an immutable nested instance"
+        )
+        assert class_global_offenders({"_WRAPPER_CLASS": _ClassAttrWrapper}) == [
+            "class _WRAPPER_CLASS.inner.state holds a mutable container"
+        ], "runtime class scan did not recurse into a nested instance"
+        assert class_global_offenders({"_IMMUTABLE_WRAPPER_CLASS": _ImmutableWrapper}) == [], (
+            "runtime class scan over-flagged an immutable nested instance"
+        )
+
         # Self-check: the walk must look inside immutable containers for
         # mutable state and shared defaults, not just at the top-level
         # binding, and must not over-flag immutable lambda defaults.
         assert any(
             is_mutable_runtime_value(child)
             or (isinstance(child, types.FunctionType) and has_shared_state(child))
-            for child in iter_nested_values((lambda acc=[]: acc,))
+            for child, _ in iter_nested_values((lambda acc=[]: acc,))
         ), "runtime walk missed a mutable default nested in a tuple"
         assert not any(
             is_mutable_runtime_value(child)
             or (isinstance(child, types.FunctionType) and has_shared_state(child))
-            for child in iter_nested_values((lambda acc=1: acc,))
+            for child, _ in iter_nested_values((lambda acc=1: acc,))
         ), "runtime walk over-flagged an immutable lambda default in a tuple"
         assert any(
-            is_mutable_runtime_value(child) for child in iter_nested_values(([], {"k": (1, 2)}))
+            is_mutable_runtime_value(child) for child, _ in iter_nested_values(([], {"k": (1, 2)}))
         ), "runtime walk missed a mutable container nested in a dict/tuple"
 
         # Self-check: the module-global scan exempts ``pytestmark`` the same
@@ -3988,7 +4189,6 @@ class TestProbeClass:
         offenders.extend(module_global_offenders(globals()))
         offenders.extend(class_global_offenders(globals()))
 
-        assert offenders == [], (
-            "mutable container bound at module or class scope; "
-            "module-level names are read-only constants"
+        assert offenders == [], "mutable container bound at module or class scope: " + "; ".join(
+            offenders
         )
