@@ -53,21 +53,10 @@ updates:
     labels:
       - dependencies
       - python
-  - package-ecosystem: pip
-    directory: /
-    schedule:
-      interval: weekly
-      day: monday
-      time: "06:00"
-      timezone: "Etc/UTC"
-    target-branch: main
-    groups:
-      dev-dependencies:
-        applies-to: version-updates
-        patterns:
-          - "*"
-    assignees:
-      - DewaldOosthuizen
-    labels:
-      - dependencies
-      - python
+  # No `pip` entry is configured on purpose. Dependabot's pip ecosystem also
+  # scans `pyproject.toml`, which the `uv` entry above already monitors, so a
+  # bump would open a duplicate PR touching `pyproject.toml` and the generated
+  # `requirements-docs.txt`. `uv.lock` is the single source of truth;
+  # `requirements-docs.txt` is regenerated from it by `make update-docs-reqs`
+  # and enforced by the `check-docs-deps` gate, so it must not be a Dependabot
+  # target either.

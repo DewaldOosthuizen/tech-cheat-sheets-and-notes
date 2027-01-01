@@ -6,7 +6,10 @@ Covers:
   - ``actions/setup-python`` is on v7.1.0 or newer in both workflows
   - every action used by the workflows is in the reviewed allowlist
   - Dependabot has weekly, independently grouped entries for GitHub Actions,
-    npm, uv, and pip
+    npm, and uv. There is deliberately no pip entry: its ecosystem would also
+    scan `pyproject.toml`, which the uv entry already monitors, opening
+    duplicate PRs; `requirements-docs.txt` is generated from `uv.lock` and
+    enforced by the `check-docs-deps` gate.
   - CONTRIBUTING.md and .github/copilot-instructions.md state the pinning
     policy, the weekly grouped cadence, and the npm compatibility constraints
 """
@@ -45,9 +48,8 @@ ALLOWED_ACTIONS = frozenset(
 WORKFLOWS = (PR_GATE, RELEASE)
 LOCAL_ACTION_PREFIXES = ("./", "docker://")
 
-REQUIRED_ECOSYSTEMS = ("github-actions", "npm", "uv", "pip")
+REQUIRED_ECOSYSTEMS = ("github-actions", "npm", "uv")
 REQUIRED_DIRECTORY = "/"
-REQUIRED_PIP_TARGET_BRANCH = "main"
 _SAME_PR_MARKERS = ("same PR", "same pull request", "same commit")
 _POST_MERGE_MARKERS = (
     "follow-up",
@@ -67,15 +69,20 @@ REQUIRED_GROUPS = {
     "github-actions": "github-actions",
     "npm": "npm-dependencies",
     "uv": "uv-dependencies",
-    "pip": "dev-dependencies",
 }
 REQUIRED_LABELS = {
     "github-actions": ("dependencies", "github_actions"),
     "npm": ("dependencies",),
-    "uv": ("dependencies",),
-    "pip": ("dependencies", "python"),
+    "uv": ("dependencies", "python"),
 }
 ASSIGNEE = "DewaldOosthuizen"
+
+# One case per required label so each one is removed individually; removing a
+# whole label list at once would let a missing label slip through when the
+# remaining labels still satisfy the validator.
+REQUIRED_LABEL_CASES = [
+    (ecosystem, label) for ecosystem in REQUIRED_ECOSYSTEMS for label in REQUIRED_LABELS[ecosystem]
+]
 
 
 class UsesEntry(NamedTuple):
@@ -299,10 +306,10 @@ def _dependabot_violations(text: str, source: str = ".github/dependabot.yml") ->
                 f"found {entry.get('directory')!r}"
             )
         target_branch = entry.get("target-branch")
-        if ecosystem == "pip" and target_branch != REQUIRED_PIP_TARGET_BRANCH:
+        if target_branch is not None:
             violations.append(
-                f"{source}: pip must retain 'target-branch: {REQUIRED_PIP_TARGET_BRANCH}', "
-                f"found {target_branch!r}"
+                f"{source}: 'target-branch' is not configured in the reviewed "
+                f"dependabot.yml, found {target_branch!r}"
             )
         groups = entry.get("groups", {})
         if not isinstance(groups, dict):
@@ -450,12 +457,23 @@ class TestWorkflowActionPinning:
 
 
 class TestDependabotGrouping:
-    """Dependabot keeps four ecosystems on one weekly cadence with independent groups."""
+    """Dependabot keeps three ecosystems on one weekly cadence with independent groups."""
 
     def test_compliant_configuration_has_no_violations(self):
         """The single validator accepts the reviewed configuration."""
         violations = _dependabot_violations(DEPENDABOT_TEXT, DEPENDABOT.name)
         assert violations == [], "\n".join(violations)
+
+    def test_no_pip_entry_monitors_pyproject_toml(self):
+        """The uv entry is the only entry allowed to scan pyproject.toml."""
+        entries = _dependabot_entries()
+        assert "pip" not in entries, (
+            "a pip entry would also scan pyproject.toml, opening duplicate PRs with "
+            "the uv entry; see CONTRIBUTING.md section 13"
+        )
+        assert entries["uv"]["directory"] == REQUIRED_DIRECTORY, (
+            "the uv entry must monitor the repository root holding pyproject.toml and uv.lock"
+        )
 
     @pytest.mark.parametrize("ecosystem", REQUIRED_ECOSYSTEMS, ids=lambda value: value)
     def test_each_ecosystem_entry_has_the_reviewed_group(self, ecosystem: str):
@@ -579,8 +597,8 @@ class TestPolicyRejectsInvalidInput:
         assert any(needles[mutation] in v for v in violations), violations
 
     def test_dependabot_rejects_duplicate_ecosystem(self):
-        violations = _dependabot_violations(_dependabot_text_with_duplicate_ecosystem("pip"))
-        assert any("duplicate update entry for 'pip'" in v for v in violations), violations
+        violations = _dependabot_violations(_dependabot_text_with_duplicate_ecosystem("uv"))
+        assert any("duplicate update entry for 'uv'" in v for v in violations), violations
 
     def test_dependabot_rejects_unexpected_ecosystem(self):
         violations = _dependabot_violations(_dependabot_text_with_extra_ecosystem("cargo"))
@@ -591,11 +609,17 @@ class TestPolicyRejectsInvalidInput:
         violations = _dependabot_violations(_dependabot_text_with(ecosystem, assignees=[]))
         assert any("must retain the assignee" in v for v in violations), violations
 
-    @pytest.mark.parametrize("ecosystem", REQUIRED_ECOSYSTEMS, ids=lambda value: value)
-    def test_dependabot_rejects_missing_label(self, ecosystem: str):
-        labels = list(REQUIRED_LABELS[ecosystem][1:])
+    @pytest.mark.parametrize(
+        ("ecosystem", "label"),
+        REQUIRED_LABEL_CASES,
+        ids=[f"{ecosystem}-{label}" for ecosystem, label in REQUIRED_LABEL_CASES],
+    )
+    def test_dependabot_rejects_missing_required_label(self, ecosystem: str, label: str):
+        labels = [existing for existing in REQUIRED_LABELS[ecosystem] if existing != label]
         violations = _dependabot_violations(_dependabot_text_with(ecosystem, labels=labels))
-        assert any("must retain the labels" in v for v in violations), violations
+        assert any("must retain the labels" in v for v in violations), (
+            f"removing the {label!r} label from {ecosystem} must be reported, got {violations!r}"
+        )
 
     @pytest.mark.parametrize("ecosystem", REQUIRED_ECOSYSTEMS, ids=lambda value: value)
     def test_dependabot_rejects_wrong_directory(self, ecosystem: str):
@@ -607,15 +631,12 @@ class TestPolicyRejectsInvalidInput:
         violations = _dependabot_violations(_dependabot_text_without_key(ecosystem, "directory"))
         assert any(f"{ecosystem} must declare 'directory: /'" in v for v in violations), violations
 
-    def test_dependabot_rejects_wrong_pip_target_branch(self):
+    @pytest.mark.parametrize("ecosystem", REQUIRED_ECOSYSTEMS, ids=lambda value: value)
+    def test_dependabot_rejects_target_branch_on_any_entry(self, ecosystem: str):
         violations = _dependabot_violations(
-            _dependabot_text_with("pip", **{"target-branch": "develop"})
+            _dependabot_text_with(ecosystem, **{"target-branch": "main"})
         )
-        assert any("pip must retain 'target-branch: main'" in v for v in violations), violations
-
-    def test_dependabot_rejects_missing_pip_target_branch(self):
-        violations = _dependabot_violations(_dependabot_text_without_key("pip", "target-branch"))
-        assert any("pip must retain 'target-branch: main'" in v for v in violations), violations
+        assert any("'target-branch' is not configured" in v for v in violations), violations
 
 
 def _sentences_containing(section: str, needles: tuple[str, ...]) -> list[str]:
@@ -664,8 +685,11 @@ class TestDependencyGuidance:
         assert "# vX.Y.Z" in text
         assert "mutable" in lowered and "prohibited" in lowered
         assert "weekly" in lowered
-        for group in ("github-actions", "npm-dependencies", "uv-dependencies", "dev-dependencies"):
+        for group in ("github-actions", "npm-dependencies", "uv-dependencies"):
             assert group in lowered, f"copilot instructions must document the {group} group"
+        assert "no pip ecosystem entry" in lowered, (
+            "copilot instructions must explain why pip is deliberately not monitored"
+        )
         assert "puppeteer@26.3.0" in text
         assert "node >=22.12" in lowered
         assert "^25.0.0" in text
@@ -728,4 +752,16 @@ class TestDependencyGuidance:
         section = _contributing_section_13()
         assert "applies-to: version-updates" in section, (
             "section 13 must document that every group sets applies-to: version-updates"
+        )
+
+    def test_contributing_section_13_documents_three_ecosystems_and_no_pip_entry(self):
+        section = _contributing_section_13()
+        assert "three ecosystems" in section, (
+            "section 13 must describe the three monitored ecosystems"
+        )
+        assert "no `pip` entry" in section, (
+            "section 13 must explain why pip is deliberately not monitored"
+        )
+        assert "dev-dependencies" not in section, (
+            "section 13 must not describe a pip dev-dependencies group that no longer exists"
         )

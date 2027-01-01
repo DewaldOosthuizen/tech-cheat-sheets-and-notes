@@ -560,27 +560,32 @@ for maximum compatibility.
 
 ## 13. Dependabot update strategy
 
-Dependabot monitors four ecosystems on a weekly schedule (Mondays at
+Dependabot monitors three ecosystems on a weekly schedule (Mondays at
 06:00 UTC) with intentionally independent update groups:
 
 | Ecosystem        | Scope                                      | Grouping |
 |-----------------|--------------------------------------------|----------|
 | `github-actions` | CI action versions in `.github/workflows/` | Grouped  |
 | `npm`            | Node dev deps (`markdownlint-cli2`, `mmdc`) | Grouped  |
-| `uv`             | Python/uv lock (`uv.lock`)                 | Grouped  |
-| `pip`            | Python dev deps (`ruff`, `pytest`, etc.)   | Grouped  |
+| `uv`             | Python/uv lock (`uv.lock`) and `pyproject.toml` | Grouped  |
 
-The groups are named `github-actions`, `npm-dependencies`,
-`uv-dependencies`, and the existing `dev-dependencies` for pip. Each
-uses pattern `"*"`, and different ecosystems never share a group. This
-prevents reviewer fatigue from a flood of individual version-bump PRs.
+The groups are named `github-actions`, `npm-dependencies`, and
+`uv-dependencies`. Each uses pattern `"*"`, and different ecosystems
+never share a group. This prevents reviewer fatigue from a flood of
+individual version-bump PRs.
 
 Each group also sets `applies-to: version-updates`, so security updates
 are not folded into version-bump PRs.
 
-The `pip` entry additionally specifies `target-branch: main` to avoid
-branch-mismatch issues when the default branch resolution differs from
-the intended merge target.
+There is deliberately no `pip` entry. Dependabot's pip ecosystem also
+scans `pyproject.toml`, which the `uv` entry already monitors, so a pip
+bump would open a duplicate PR that edits `pyproject.toml` and the
+generated `requirements-docs.txt`. `uv.lock` is the single source of
+truth, and `requirements-docs.txt` is generated from it by
+`make update-docs-reqs` and enforced by the `check-docs-deps` gate, so
+it must not be a Dependabot target either. The `uv` entry pins
+`directory: /`, which is the directory holding `uv.lock` and
+`pyproject.toml`.
 
 A Dependabot `uv` PR changes `uv.lock`, but Dependabot cannot run
 `make update-docs-reqs`. If the bump touches the `docs` extra or a shared
@@ -588,8 +593,8 @@ transitive dependency, `requirements-docs.txt` must be regenerated and
 committed in the same PR as the update; otherwise the `check-docs-deps` gate
 fails, because it diffs the committed file against
 `uv export --extra docs --no-dev`. Run `make update-docs-reqs` and
-`make check-docs-deps` before merging so the regenerated file is part of the
-same commit as the bump.
+`make check-docs-deps` before merging so the regenerated file is committed
+in that same PR.
 
 If a uv PR is merged without the regenerated file, open a follow-up PR that
 runs `make update-docs-reqs` and `make check-docs-deps` and commits the
@@ -601,12 +606,11 @@ Adding a new third-party action to either workflow requires adding its
 or version comment does not require a test change; the allowlist is the
 review gate that catches an unpinned or unreviewed action.
 
-Do not remove the `groups` or `target-branch` fields from
-`.github/dependabot.yml` during maintenance — dropping `groups` reverts to
-ungrouped, potentially noisy Dependabot PRs, and dropping `target-branch`
-lets pip updates open against an unexpected base branch. Every entry also
-pins `directory: /` so each monitor covers the repository root holding
-`uv.lock` and `requirements-docs.txt`.
+Do not remove the `groups` field from
+`.github/dependabot.yml` during maintenance — dropping it reverts to
+ungrouped, potentially noisy Dependabot PRs. Every entry pins
+`directory: /` so each monitor covers the repository root holding
+`uv.lock` and `pyproject.toml`.
 
 ## 14. Production releases
 

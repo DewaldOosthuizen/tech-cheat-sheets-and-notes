@@ -185,11 +185,16 @@ third-party action, its version comment, its commit SHA, and each
 updates.
 
 Dependabot runs weekly (Mondays at 06:00 UTC) with intentionally
-independent groups: `github-actions`, `npm-dependencies`, `uv-dependencies`,
-and the existing pip `dev-dependencies` group. Never merge different
-ecosystems into one group. Each group also sets `applies-to:
-version-updates`, so security updates are not folded into version-bump
-PRs.
+independent groups: `github-actions`, `npm-dependencies`, and
+`uv-dependencies`. Never merge different ecosystems into one group. Each
+group also sets `applies-to: version-updates`, so security updates are
+not folded into version-bump PRs.
+
+There is deliberately no pip ecosystem entry: Dependabot's pip ecosystem
+also scans `pyproject.toml`, which the `uv` entry already monitors, so a
+pip bump would open a duplicate PR. `uv.lock` is the source of truth and
+`requirements-docs.txt` is generated from it by `make update-docs-reqs`
+and enforced by the `check-docs-deps` gate.
 
 npm updates must respect the current Node engine and peer requirements.
 For example, `puppeteer@26.3.0` requires Node >=22.12 and conflicts with
