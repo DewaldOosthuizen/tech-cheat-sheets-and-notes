@@ -541,8 +541,10 @@ available.
 ### Drift detection
 
 A pytest test in `tests/test_docs_deps.py` compares the committed
-`requirements-docs.txt` against `uv export --extra docs --no-dev --no-header`
-output line-for-line (normalised). The test skips when `uv` is not on PATH.
+`requirements-docs.txt` against the gate's exact export command
+(`uv export --format requirements.txt --extra docs --no-dev --no-header
+--python 3.12`) output line-for-line (normalised). The test skips when
+`uv` is not on PATH.
 The `make check-docs-deps` target provides the same check without pytest.
 
 CI's `docs-build` job and Vercel's `buildCommand` both install from
@@ -587,14 +589,26 @@ it must not be a Dependabot target either. The `uv` entry pins
 `directory: /`, which is the directory holding `uv.lock` and
 `pyproject.toml`.
 
+The monitored ecosystem list is closed: `github-actions`, `npm`, and `uv`
+are the only entries this repository configures. Adding a fourth ecosystem
+(for example `docker`) is a policy change, not a routine dependency bump:
+it must also extend the policy tables in
+`tests/test_workflow_dependency_policy.py` (`REQUIRED_ECOSYSTEMS`,
+`REQUIRED_GROUPS`, and `REQUIRED_LABELS`) and this section in the same
+change. Until then the gate rejects it with a message that names the
+closed list. A `pip` entry remains forbidden for the duplication reason
+above.
+
 A Dependabot `uv` PR changes `uv.lock`, but Dependabot cannot run
 `make update-docs-reqs`. If the bump touches the `docs` extra or a shared
 transitive dependency, `requirements-docs.txt` must be regenerated and
 committed in the same PR as the update; otherwise the `check-docs-deps` gate
-fails, because it diffs the committed file against
-`uv export --extra docs --no-dev`. Run `make update-docs-reqs` and
+fails, because it diffs the committed file against the gate's exact export
+command, `uv export --format requirements.txt --extra docs --no-dev
+--no-header --python 3.12`. Run `make update-docs-reqs` and
 `make check-docs-deps` before merging so the regenerated file is committed
-in that same PR.
+in that same PR; use those targets rather than a manual `uv export` with a
+different interpreter or flag set.
 
 If a uv PR is merged without the regenerated file, open a follow-up PR that
 runs `make update-docs-reqs` and `make check-docs-deps` and commits the

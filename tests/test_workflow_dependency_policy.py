@@ -2,7 +2,9 @@
 
 Covers:
   - every third-party ``uses:`` reference in every workflow is pinned to a
-    40-character commit SHA with a readable ``# vX.Y.Z`` version comment
+    40-character commit SHA with a readable ``# vX.Y.Z`` version comment;
+    reusable workflow calls (``owner/repo/.github/workflows/*.yml@<sha>``)
+    are pinned to the SHA and do not require a version comment
   - ``actions/setup-python`` is pinned to a reviewed v7.1.0-or-newer commit
     in every workflow that uses it (the comment alone is not trusted)
   - every action used by the workflows is in the reviewed allowlist
@@ -199,6 +201,16 @@ SETUP_PYTHON_WORKFLOWS = tuple(
 )
 
 
+_WORKFLOW_FILE_SUFFIXES = (".yml", ".yaml")
+
+
+def _is_reusable_workflow(action: str) -> bool:
+    """Return True for ``owner/repo/.github/workflows/<name>.yml[.yaml]`` calls."""
+    if "/.github/workflows/" not in action:
+        return False
+    return action.rsplit("/", 1)[-1].endswith(_WORKFLOW_FILE_SUFFIXES)
+
+
 def _action_violations(text: str, source: str) -> list[str]:
     """Return every pinning-policy violation in ``text``; empty when compliant."""
     violations: list[str] = []
@@ -218,6 +230,18 @@ def _action_violations(text: str, source: str) -> list[str]:
         if not separator:
             violations.append(f"{source}:{entry.line} {action!r} is missing an @version/ref")
             continue
+
+        if _is_reusable_workflow(action):
+            # A reusable workflow call is pinned by the workflow file's commit
+            # SHA. GitHub's documented reusable-workflow examples use a bare
+            # 40-character SHA with no version comment, so a comment is not
+            # required here; a tag or branch ref is still rejected.
+            if not re.fullmatch(r"[0-9a-f]{40}", ref):
+                violations.append(
+                    f"{source}:{entry.line} {action} needs a 40-character commit SHA, got {ref!r}"
+                )
+            continue
+
         comment = _comment_on_line(text, entry.line)
         if not re.fullmatch(r"[0-9a-f]{40}", ref):
             violations.append(
@@ -243,7 +267,14 @@ def _used_actions(text: str, source: str) -> set[str]:
             continue
         action, separator, _ = value.partition("@")
         if separator:
-            actions.add(action)
+            if _is_reusable_workflow(action):
+                # The allowlist keys reusable workflow calls on owner/repo,
+                # matching the "add owner/repo" instruction in CONTRIBUTING.md
+                # section 13, rather than the full workflow file path.
+                parts = action.split("/")
+                actions.add(f"{parts[0]}/{parts[1]}")
+            else:
+                actions.add(action)
     return actions
 
 
@@ -328,7 +359,13 @@ def _dependabot_violations(text: str, source: str = ".github/dependabot.yml") ->
         violations.append(f"{source}: missing update entries for {missing}")
     unexpected = sorted(set(entries) - set(REQUIRED_ECOSYSTEMS))
     if unexpected:
-        violations.append(f"{source}: unexpected update entries for {unexpected}")
+        violations.append(
+            f"{source}: unexpected update entries for {unexpected}; the monitored "
+            f"ecosystem list is closed (see CONTRIBUTING.md section 13). Adding "
+            f"one requires extending REQUIRED_ECOSYSTEMS, REQUIRED_GROUPS, and "
+            f"REQUIRED_LABELS in the policy test and this docs section in the "
+            f"same change"
+        )
 
     for ecosystem in REQUIRED_ECOSYSTEMS:
         entry = entries.get(ecosystem)
@@ -731,6 +768,34 @@ class TestPolicyRejectsInvalidInput:
         assert "octo/repo/.github/workflows/release.yml" in violations[0]
         assert "not-an-action" not in violations[0]
 
+    def test_job_level_reusable_workflow_sha_needs_no_version_comment(self):
+        """A SHA-pinned reusable workflow call is compliant without a comment."""
+        text = (
+            "name: negative\n"
+            "on: push\n"
+            "jobs:\n"
+            "  call:\n"
+            "    uses: octo/repo/.github/workflows/release.yml"
+            "@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+            "    with:\n"
+            "      uses: not-an-action\n"
+        )
+        assert _action_violations(text, "negative.yml") == []
+        # The allowlist keys the call on owner/repo, not the workflow path.
+        assert _used_actions(text, "negative.yml") == {"octo/repo"}
+
+    def test_job_level_reusable_workflow_tag_is_still_rejected(self):
+        text = (
+            "name: negative\n"
+            "on: push\n"
+            "jobs:\n"
+            "  call:\n"
+            "    uses: octo/repo/.github/workflows/release.yml@main\n"
+        )
+        violations = _action_violations(text, "negative.yml")
+        assert len(violations) == 1, violations
+        assert "40-character commit SHA" in violations[0]
+
     @pytest.mark.parametrize("ecosystem", REQUIRED_ECOSYSTEMS, ids=lambda value: value)
     @pytest.mark.parametrize(
         ("key", "value"),
@@ -950,6 +1015,23 @@ class TestDependencyGuidance:
         )
         assert "dev-dependencies" not in section, (
             "section 13 must not describe a pip dev-dependencies group that no longer exists"
+        )
+
+    def test_dependabot_closed_ecosystem_policy_is_documented(self):
+        """The gate rejects extras only because the monitored list is documented as closed."""
+        section = _contributing_section_13()
+        assert "closed" in section.lower(), (
+            "section 13 must state that the monitored ecosystem list is closed"
+        )
+        assert "REQUIRED_ECOSYSTEMS" in section, (
+            "section 13 must point at the policy table that governs additions"
+        )
+        copilot = " ".join(COPILOT_INSTRUCTIONS.read_text(encoding="utf-8").split())
+        assert "closed" in copilot.lower(), (
+            "copilot instructions must state that the monitored ecosystem list is closed"
+        )
+        assert "REQUIRED_ECOSYSTEMS" in copilot, (
+            "copilot instructions must point at the policy table that governs additions"
         )
 
     def test_guidance_documents_target_branch_is_forbidden(self):

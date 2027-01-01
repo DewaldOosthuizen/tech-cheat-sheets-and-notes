@@ -202,6 +202,14 @@ pip bump would open a duplicate PR. `uv.lock` is the source of truth and
 `requirements-docs.txt` is generated from it by `make update-docs-reqs`
 and enforced by the `check-docs-deps` gate.
 
+The monitored ecosystem list is closed: only `github-actions`, `npm`, and
+`uv` entries are allowed. Adding another ecosystem (for example `docker`)
+is a policy change: extend `REQUIRED_ECOSYSTEMS`, `REQUIRED_GROUPS`, and
+`REQUIRED_LABELS` in `tests/test_workflow_dependency_policy.py` and this
+section in the same change. Until then the gate rejects it with an
+actionable message. A `pip` entry remains forbidden because it would
+duplicate the `uv` entry's `pyproject.toml` scan.
+
 If a uv PR touches the `docs` extra or a shared transitive dependency, run
 `make update-docs-reqs` and commit the regenerated `requirements-docs.txt`
 in the same PR; otherwise `check-docs-deps` fails.
