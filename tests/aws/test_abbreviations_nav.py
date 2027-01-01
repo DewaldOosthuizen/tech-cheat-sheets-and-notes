@@ -8,6 +8,9 @@ Verifies that:
   - docs/aws/files/exams/exams.md has Abbreviations as first data row in the table
 """
 
+import re
+import unicodedata
+
 import pytest
 import yaml
 from conftest import REPO_ROOT, unescape_abbrev_text
@@ -34,6 +37,71 @@ AWS_REQUIRED_ABBREVIATIONS = [
     "VPC",
     "WAF",
 ]
+
+# Every abbreviation in the reference table, in file order. Pinning the full
+# sequence (not just a lower bound) makes row loss or reordering fail loudly.
+EXPECTED_ABBREVIATIONS = (
+    "ACL",
+    "ACM",
+    "ALB",
+    "AMI",
+    "ARN",
+    "AZ",
+    "CDN",
+    "CIDR",
+    "CMK",
+    "CPU",
+    "CRR",
+    "DAX",
+    "DLQ",
+    "DNS",
+    "DR",
+    "DRT",
+    "EBS",
+    "EC2",
+    "ECS",
+    "EFS",
+    "EKS",
+    "ETL",
+    "FIFO",
+    "GPU",
+    "HA",
+    "IA",
+    "IAM",
+    "KMS",
+    "MFA",
+    "ML",
+    "MTBF",
+    "MTTR",
+    "NAT",
+    "NFS",
+    "NLB",
+    "OIDC",
+    "OLAP",
+    "OU",
+    "PII",
+    "RDS",
+    "RPO",
+    "RTO",
+    "S3",
+    "SAML",
+    "SCP",
+    "SIEM",
+    "SLA",
+    "SNS",
+    "SQL",
+    "SQS",
+    "SSE",
+    "SSO",
+    "STS",
+    "TCP",
+    "TLS",
+    "TPS",
+    "UDP",
+    "VPC",
+    "VPN",
+    "WAF",
+)
 
 
 # ── Fixtures ─────────────────────────────────────────────────────────────────
@@ -69,7 +137,7 @@ def aws_exams_text():
 
 
 class TestAbbreviationUnescaping:
-    """Abbreviation text is unescaped without rewriting hyphens."""
+    """Abbreviation text is unescaped without rewriting hyphens or Unicode."""
 
     @pytest.mark.parametrize(
         ("raw", "expected"),
@@ -79,51 +147,159 @@ class TestAbbreviationUnescaping:
             ("EC2&amp;S3", "EC2&S3"),
             ("&lt;b&gt;EC2&lt;/b&gt;", "<b>EC2</b>"),
             ("EC2-Classic &amp; S3", "EC2-Classic & S3"),
+            ("\uff25\uff23\uff32", "\uff25\uff23\uff32"),
+            ("\ufb01", "\ufb01"),
+            ("e\u0301", "e\u0301"),
         ],
     )
     def test_unescape_preserves_hyphens_and_entities(self, raw: str, expected: str) -> None:
         assert unescape_abbrev_text(raw) == expected
 
+    def test_unicode_cases_are_nfkc_changing(self) -> None:
+        """The Unicode cases must differ under NFKC or they cannot catch a regression."""
+        for raw in ("\uff25\uff23\uff32", "\ufb01", "e\u0301"):
+            assert unicodedata.normalize("NFKC", raw) != raw
+
+
+_SEPARATOR_CELL_RE = re.compile(r"^:?-+:?$")
+
+
+def _split_table_row(line: str) -> list[str]:
+    """Split a Markdown table row on unescaped pipes.
+
+    A pipe preceded by a backslash is treated as literal text inside a cell
+    rather than a column separator, and is unescaped in the returned cell.
+
+    Args:
+        line: One line from a Markdown table.
+
+    Returns:
+        The row's cells, stripped and with ``\\|`` unescaped to ``|``.
+    """
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    cells = re.split(r"(?<!\\)\|", stripped)
+    return [cell.replace("\\|", "|").strip() for cell in cells]
+
 
 def _parse_abbrev_rows(text: str) -> list[tuple[str, str]]:
     """Return ``(abbreviation, definition)`` pairs from the abbreviations table.
+
+    The table is located by its header row, so unrelated pipe-delimited prose
+    outside the table is ignored. Rows inside the table are validated: any line
+    starting with ``|`` that does not produce exactly two cells raises
+    ``ValueError`` instead of being silently dropped. Escaped pipes (``\\|``)
+    stay inside their cell, and alignment separators (``:---``, ``---:``,
+    ``:---:``) are recognised.
 
     Args:
         text: The contents of the AWS abbreviations Markdown file.
 
     Returns:
         One ``(abbreviation, definition)`` pair per data row, in file order.
+
+    Raises:
+        ValueError: If the table header, its separator, or any data row is
+            malformed.
     """
+    lines = text.splitlines()
+    header_index = None
+    for index, line in enumerate(lines):
+        if line.strip().startswith("|"):
+            cells = _split_table_row(line)
+            if len(cells) == 2 and cells[0].lower() == "abbreviation":
+                header_index = index
+                break
+    if header_index is None:
+        raise ValueError("No '| Abbreviation | Definition |' header row found")
+
+    if header_index + 1 >= len(lines):
+        raise ValueError("Abbreviations table has no separator row")
+    separator = _split_table_row(lines[header_index + 1])
+    if len(separator) != 2 or not all(_SEPARATOR_CELL_RE.match(cell) for cell in separator):
+        raise ValueError(
+            "Expected a two-column alignment separator after the abbreviations "
+            f"header, got {separator!r}"
+        )
+
     rows = []
-    for line in text.splitlines():
+    for line_number in range(header_index + 2, len(lines)):
+        line = lines[line_number]
         stripped = line.strip()
         if not stripped.startswith("|"):
-            continue
-        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+            break
+        cells = _split_table_row(stripped)
         if len(cells) != 2:
-            continue
-        if cells[0] == "---" and cells[1] == "---":
-            continue
-        if cells[0].lower() == "abbreviation":
-            continue
+            raise ValueError(
+                f"Malformed abbreviation table row at line {line_number + 1}: "
+                f"expected 2 cells, got {len(cells)}: {line!r}"
+            )
+        if all(_SEPARATOR_CELL_RE.match(cell) for cell in cells):
+            raise ValueError(f"Unexpected separator row at line {line_number + 1}: {line!r}")
         rows.append((cells[0], cells[1]))
     return rows
 
 
 class TestAbbreviationContentUnescaping:
-    """The stored abbreviations table must survive unescaping unchanged."""
+    """The stored table keeps its hyphens and unescapes its entities."""
 
-    def test_parsed_table_is_unchanged_by_unescaping(self, aws_abbrev_text):
+    def test_parsed_table_matches_pinned_abbreviations(self, aws_abbrev_text):
         rows = _parse_abbrev_rows(aws_abbrev_text)
-        assert len(rows) >= 10, f"Expected at least 10 abbreviation rows, got {len(rows)}"
+        assert [abbrev for abbrev, _ in rows] == list(EXPECTED_ABBREVIATIONS), (
+            f"Parsed abbreviation rows do not match the pinned abbreviation sequence; "
+            f"got {len(rows)} rows"
+        )
+
+    def test_hyphenated_table_cells_survive_unescaping(self, aws_abbrev_text):
+        rows = _parse_abbrev_rows(aws_abbrev_text)
+        hyphenated = [
+            (abbrev, definition)
+            for abbrev, definition in rows
+            if "-" in abbrev or "-" in definition
+        ]
+        assert hyphenated, "Expected hyphenated table content to exercise the hyphen rule"
         normalised = [
             (unescape_abbrev_text(abbrev), unescape_abbrev_text(definition))
-            for abbrev, definition in rows
+            for abbrev, definition in hyphenated
         ]
-        assert normalised == rows, (
-            "Unescaping changed abbreviation table content; hyphens and entities "
-            "must be preserved verbatim"
+        assert normalised == hyphenated, (
+            "Unescaping rewrote hyphens in table content; hyphens must be preserved "
+            "while HTML entities are unescaped"
         )
+
+    def test_entities_are_unescaped_in_fixture_rows(self):
+        text = (
+            "| Abbreviation | Definition |\n"
+            "| --- | --- |\n"
+            "| RDS | RDS &amp; S3 |\n"
+            "| EC2-Classic | EC2-Classic &amp; S3 |\n"
+            "| ESCAPED | A \\| B &amp; C |\n"
+        )
+        rows = _parse_abbrev_rows(text)
+        assert [
+            (unescape_abbrev_text(abbrev), unescape_abbrev_text(definition))
+            for abbrev, definition in rows
+        ] == [
+            ("RDS", "RDS & S3"),
+            ("EC2-Classic", "EC2-Classic & S3"),
+            ("ESCAPED", "A | B & C"),
+        ]
+
+    def test_parser_accepts_alignment_separators(self):
+        text = "| Abbreviation | Definition |\n|:---|:---:|\n| RDS | RDS &amp; S3 |\n"
+        rows = _parse_abbrev_rows(text)
+        assert [
+            (unescape_abbrev_text(abbrev), unescape_abbrev_text(definition))
+            for abbrev, definition in rows
+        ] == [("RDS", "RDS & S3")]
+
+    def test_parser_rejects_malformed_rows(self):
+        text = "| Abbreviation | Definition |\n| --- | --- |\n| RDS | RDS &amp; S3 | extra |\n"
+        with pytest.raises(ValueError, match="expected 2 cells"):
+            _parse_abbrev_rows(text)
 
 
 class TestAwsAbbreviationsFileExists:
@@ -152,25 +328,17 @@ class TestAwsAbbreviationsTableStructure:
         assert "| --- | --- |" in aws_abbrev_text
 
     def test_table_has_data_rows(self, aws_abbrev_text):
-        lines = aws_abbrev_text.splitlines()
-        data_rows = [
-            ln
-            for ln in lines
-            if ln.strip().startswith("|") and "---" not in ln and "Abbreviation" not in ln
-        ]
-        assert len(data_rows) >= 10, f"Expected at least 10 abbreviation rows, got {len(data_rows)}"
+        rows = _parse_abbrev_rows(aws_abbrev_text)
+        assert len(rows) == len(EXPECTED_ABBREVIATIONS), (
+            f"Expected {len(EXPECTED_ABBREVIATIONS)} abbreviation rows, got {len(rows)}"
+        )
 
 
 class TestAwsAbbreviationsAlphaOrder:
     """Abbreviations must appear in alphabetical order (first column)."""
 
     def test_alphabetically_sorted(self, aws_abbrev_text):
-        lines = aws_abbrev_text.splitlines()
-        abbrevs = []
-        for ln in lines:
-            if ln.strip().startswith("|") and "---" not in ln and "Abbreviation" not in ln:
-                first_col = ln.split("|")[1].strip()
-                abbrevs.append(first_col)
+        abbrevs = [abbrev for abbrev, _ in _parse_abbrev_rows(aws_abbrev_text)]
         assert abbrevs == sorted(abbrevs), f"Abbreviations are not sorted: {abbrevs}"
 
 
