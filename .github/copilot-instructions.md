@@ -187,7 +187,9 @@ updates.
 Dependabot runs weekly (Mondays at 06:00 UTC) with intentionally
 independent groups: `github-actions`, `npm-dependencies`, `uv-dependencies`,
 and the existing pip `dev-dependencies` group. Never merge different
-ecosystems into one group.
+ecosystems into one group. Each group also sets `applies-to:
+version-updates`, so security updates are not folded into version-bump
+PRs.
 
 npm updates must respect the current Node engine and peer requirements.
 For example, `puppeteer@26.3.0` requires Node >=22.12 and conflicts with

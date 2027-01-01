@@ -86,12 +86,14 @@ class UsesEntry(NamedTuple):
 
 
 def _uses_entries(text: str, source: str) -> list[UsesEntry]:
-    """Return every ``uses:`` value in ``text`` with its line number.
+    """Return every step- or job-level ``uses:`` value with its line number.
 
     Parsing the document as YAML means both the mapping form
     (``uses: owner/repo@sha  # v1.2.3``) and the compact list form
-    (``- uses: owner/repo@sha  # v1.2.3``) are found instead of skipped. A
-    ``uses`` value that is not a scalar string is an error.
+    (``- uses: owner/repo@sha  # v1.2.3``) are found instead of skipped. Only
+    ``uses`` keys on a step or job mapping are action references; a ``with``
+    input named ``uses`` (for example ``with: {uses: something}``) is data, not
+    an action. A ``uses`` value that is not a scalar string is an error.
     """
     try:
         document = yaml.compose(text, Loader=yaml.SafeLoader)
@@ -102,24 +104,45 @@ def _uses_entries(text: str, source: str) -> list[UsesEntry]:
 
     entries: list[UsesEntry] = []
 
-    def walk(node: yaml.Node) -> None:
+    def walk(node: yaml.Node, context: str | None) -> None:
         if isinstance(node, yaml.MappingNode):
+            if context in {"job", "step"}:
+                # The mapping itself is a job or a step; inspect only its
+                # top-level keys so inputs nested under ``with`` are ignored.
+                for key_node, value_node in node.value:
+                    key = key_node.value if isinstance(key_node, yaml.ScalarNode) else None
+                    if key == "uses":
+                        if not isinstance(value_node, yaml.ScalarNode):
+                            raise AssertionError(
+                                f"{source}:{value_node.start_mark.line + 1}: "
+                                "'uses' must be a scalar action reference"
+                            )
+                        entries.append(UsesEntry(value_node.start_mark.line + 1, value_node.value))
+                    elif key == "steps":
+                        if isinstance(value_node, yaml.SequenceNode):
+                            for item in value_node.value:
+                                walk(item, "step")
+                    else:
+                        walk(value_node, None)
+                return
             for key_node, value_node in node.value:
                 key = key_node.value if isinstance(key_node, yaml.ScalarNode) else None
-                if key == "uses":
-                    if not isinstance(value_node, yaml.ScalarNode):
-                        raise AssertionError(
-                            f"{source}:{value_node.start_mark.line + 1}: "
-                            "'uses' must be a scalar action reference"
-                        )
-                    entries.append(UsesEntry(value_node.start_mark.line + 1, value_node.value))
-                    continue
-                walk(value_node)
+                if key == "jobs":
+                    # Each value under ``jobs`` is one job definition.
+                    for _, job_node in value_node.value:
+                        walk(job_node, "job")
+                elif key == "steps":
+                    # Each item in a steps sequence is one step.
+                    if isinstance(value_node, yaml.SequenceNode):
+                        for item in value_node.value:
+                            walk(item, "step")
+                else:
+                    walk(value_node, None)
         elif isinstance(node, yaml.SequenceNode):
             for item in node.value:
-                walk(item)
+                walk(item, None)
 
-    walk(document)
+    walk(document, None)
     return entries
 
 
@@ -495,6 +518,31 @@ class TestPolicyRejectsInvalidInput:
         )
         assert _action_violations(text, "negative.yml") == []
 
+    def test_with_input_named_uses_is_not_an_action_reference(self):
+        text = _workflow_with_steps(
+            "      - name: Configure",
+            "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1",
+            "        with:",
+            "          uses: some-input",
+        )
+        assert _action_violations(text, "negative.yml") == []
+        assert _used_actions(text, "negative.yml") == {"actions/checkout"}
+
+    def test_job_level_uses_is_reported_while_with_input_named_uses_is_ignored(self):
+        text = (
+            "name: negative\n"
+            "on: push\n"
+            "jobs:\n"
+            "  call:\n"
+            "    uses: octo/repo/.github/workflows/release.yml@main  # v1.0.0\n"
+            "    with:\n"
+            "      uses: not-an-action\n"
+        )
+        violations = _action_violations(text, "negative.yml")
+        assert len(violations) == 1, violations
+        assert "octo/repo/.github/workflows/release.yml" in violations[0]
+        assert "not-an-action" not in violations[0]
+
     @pytest.mark.parametrize("ecosystem", REQUIRED_ECOSYSTEMS, ids=lambda value: value)
     @pytest.mark.parametrize(
         ("key", "value"),
@@ -577,6 +625,20 @@ def _sentences_containing(section: str, needles: tuple[str, ...]) -> list[str]:
     return [sentence for sentence in sentences if any(needle in sentence for needle in needles)]
 
 
+def _requires_same_pr_regeneration(section: str) -> bool:
+    """Return whether one sentence requires regeneration in the same PR.
+
+    The regeneration instruction and the same-PR requirement must share a
+    sentence; a separate "same commit as the bump" sentence is not enough.
+    """
+    related = _sentences_containing(section, ("make update-docs-reqs", "requirements-docs.txt"))
+    return any(
+        "must be regenerated" in sentence.lower()
+        and any(marker.lower() in sentence.lower() for marker in _SAME_PR_MARKERS)
+        for sentence in related
+    )
+
+
 class TestDependencyGuidance:
     """Long-lived guidance states the pinning policy, cadence, and constraints."""
 
@@ -609,6 +671,9 @@ class TestDependencyGuidance:
         assert "^25.0.0" in text
         assert "mermaid-cli@12.2.0" in text
         assert "do not force" in lowered or "must not force" in lowered
+        assert "applies-to: version-updates" in text, (
+            "copilot instructions must document applies-to: version-updates"
+        )
 
     def test_contributing_section_13_requires_uv_docs_regeneration_in_the_same_pr(self):
         section = _contributing_section_13()
@@ -617,10 +682,12 @@ class TestDependencyGuidance:
             "section 13 must describe regenerating requirements-docs.txt after a uv bump"
         )
 
-        same_pr = [sentence for sentence in related if any(m in sentence for m in _SAME_PR_MARKERS)]
-        assert same_pr, (
-            "section 13 must require the regenerated requirements-docs.txt to be committed in "
-            "the same PR as the uv update; found: " + " ".join(related)
+        # The regeneration instruction and the same-PR requirement must share one
+        # sentence. Accepting a separate "same commit as the bump" sentence would
+        # let the requirement drift into a different PR.
+        assert _requires_same_pr_regeneration(section), (
+            "section 13 must require the regenerated requirements-docs.txt to be committed "
+            "in the same PR as the uv update in the same sentence; found: " + " ".join(related)
         )
 
         followups = [
@@ -639,9 +706,26 @@ class TestDependencyGuidance:
             "merged PR and described as a follow-up; found: " + " ".join(followups)
         )
 
+    def test_same_pr_regeneration_check_rejects_separate_same_commit_sentence(self):
+        section = (
+            "If the bump touches the `docs` extra, `requirements-docs.txt` must be "
+            "regenerated and committed. Run `make update-docs-reqs` and "
+            "`make check-docs-deps` before merging so the file is part of the same "
+            "commit as the bump."
+        )
+        assert not _requires_same_pr_regeneration(section), (
+            "a separate same-commit sentence must not satisfy the same-PR requirement"
+        )
+
     def test_contributing_section_13_documents_the_action_allowlist_gate(self):
         section = _contributing_section_13()
         assert "ALLOWED_ACTIONS" in section, (
             "section 13 must document the allowlist review gate for new actions"
         )
         assert "does not require a test change" in section
+
+    def test_contributing_section_13_documents_applies_to_version_updates(self):
+        section = _contributing_section_13()
+        assert "applies-to: version-updates" in section, (
+            "section 13 must document that every group sets applies-to: version-updates"
+        )

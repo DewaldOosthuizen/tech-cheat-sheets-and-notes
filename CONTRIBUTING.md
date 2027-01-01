@@ -575,6 +575,9 @@ The groups are named `github-actions`, `npm-dependencies`,
 uses pattern `"*"`, and different ecosystems never share a group. This
 prevents reviewer fatigue from a flood of individual version-bump PRs.
 
+Each group also sets `applies-to: version-updates`, so security updates
+are not folded into version-bump PRs.
+
 The `pip` entry additionally specifies `target-branch: main` to avoid
 branch-mismatch issues when the default branch resolution differs from
 the intended merge target.
