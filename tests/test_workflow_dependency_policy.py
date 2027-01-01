@@ -5,8 +5,11 @@ Covers:
     40-character commit SHA with a readable ``# vX.Y.Z`` version comment;
     reusable workflow calls (``owner/repo/.github/workflows/*.yml@<sha>``)
     are pinned to the SHA and do not require a version comment
-  - ``actions/setup-python`` is pinned to a reviewed v7.1.0-or-newer commit
-    in every workflow that uses it (the comment alone is not trusted)
+  - every allowlisted action is bound to one reviewed commit SHA and version
+    in ``REVIEWED_ACTION_RELEASES``, so a stale commit wearing a refreshed
+    comment is rejected for every action, not only ``actions/setup-python``
+  - ``actions/setup-python`` is additionally pinned to a v7.1.0-or-newer
+    reviewed commit; the floor is tied to the SHA, never the comment alone
   - every action used by the workflows is in the reviewed allowlist
   - Dependabot has weekly, independently grouped entries for GitHub Actions,
     npm, and uv. There is deliberately no pip entry: its ecosystem would also
@@ -34,30 +37,27 @@ CONTRIBUTING = REPO_ROOT / "CONTRIBUTING.md"
 
 SETUP_PYTHON_MIN_VERSION = (7, 1, 0)
 
-# Reviewed setup-python commits keyed by SHA, with the version comment each
-# commit must carry. The floor is enforced against this map, never against
-# the free-form comment alone, so a downgraded SHA with a refreshed
-# "# v7.1.0" comment fails. Raising the floor requires adding the new SHA
-# here and bumping SETUP_PYTHON_MIN_VERSION in the same change.
-SETUP_PYTHON_REVIEWED_SHAS = {
-    "6d4fd22b20465ccc0f7354476588e8df7c9ca0e0": "v7.1.0",
+# Every allowlisted action keyed by owner/repo, with the exact commit SHA and
+# the version comment that commit must carry. A `uses:` pin matches only when
+# both the SHA and the `# vX.Y.Z` token equal the reviewed pair, so a stale
+# commit wearing a refreshed comment is rejected for every action, not just
+# actions/setup-python. Adding or bumping an action is a test change: update
+# this map and CONTRIBUTING.md section 13 in the same change.
+REVIEWED_ACTION_RELEASES: dict[str, tuple[str, str]] = {
+    "actions/cache": ("55cc8345863c7cc4c66a329aec7e433d2d1c52a9", "v6.1.0"),
+    "actions/checkout": ("3d3c42e5aac5ba805825da76410c181273ba90b1", "v7.0.1"),
+    "actions/setup-node": ("8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce", "v7.2.0"),
+    "actions/setup-python": ("6d4fd22b20465ccc0f7354476588e8df7c9ca0e0", "v7.1.0"),
+    "actions/upload-artifact": ("cf430e030ddbb5b0abf93d22962f4752f3646cd9", "v7.0.2"),
+    "DavidAnson/markdownlint-cli2-action": (
+        "3ce8f712b5d8f31acd8e201be6d97e3d2bb23eb7",
+        "v25.1.0",
+    ),
 }
 
-# Actions the maintainers have reviewed for pinning. Bumping an action's SHA
-# or version comment requires no test change, except for
-# actions/setup-python: its SHA must be added to
-# SETUP_PYTHON_REVIEWED_SHAS (and the floor bumped when the version changes).
-# Adding a *new* action requires an entry here (see CONTRIBUTING.md section 13).
-ALLOWED_ACTIONS = frozenset(
-    {
-        "actions/cache",
-        "actions/checkout",
-        "actions/setup-node",
-        "actions/setup-python",
-        "actions/upload-artifact",
-        "DavidAnson/markdownlint-cli2-action",
-    }
-)
+# The allowlist is derived from the reviewed map, so an action can never be
+# accepted without a reviewed SHA and version.
+ALLOWED_ACTIONS = frozenset(REVIEWED_ACTION_RELEASES)
 # Derived from the workflow directory so a newly added workflow is covered by
 # the pinning and allowlist tests instead of escaping them. The coverage test
 # in TestWorkflowActionPinning asserts this list still matches the directory.
@@ -212,7 +212,11 @@ def _is_reusable_workflow(action: str) -> bool:
 
 
 def _action_violations(text: str, source: str) -> list[str]:
-    """Return every pinning-policy violation in ``text``; empty when compliant."""
+    """Return every pinning-policy violation in ``text``; empty when compliant.
+
+    Every non-reusable action must be an allowlisted action pinned to the
+    exact commit SHA and version comment in ``REVIEWED_ACTION_RELEASES``.
+    """
     violations: list[str] = []
     for entry in _uses_entries(text, source):
         value = entry.value
@@ -243,15 +247,36 @@ def _action_violations(text: str, source: str) -> list[str]:
             continue
 
         comment = _comment_on_line(text, entry.line)
+        comment_match = re.search(r"v\d+\.\d+\.\d+", comment or "")
+        comment_version = comment_match.group(0) if comment_match else None
+
         if not re.fullmatch(r"[0-9a-f]{40}", ref):
             violations.append(
                 f"{source}:{entry.line} {action} must use a 40-character commit SHA, got {ref!r}"
             )
-        # Only actions/setup-python has a reviewed SHA map, so there its
-        # comment is bound to a commit; elsewhere the comment is advisory.
-        if not re.search(r"v\d+\.\d+\.\d+", comment or ""):
+
+        reviewed = REVIEWED_ACTION_RELEASES.get(action)
+        if reviewed is None:
+            violations.append(
+                f"{source}:{entry.line} {action} is not a reviewed action; add its SHA "
+                "and version to REVIEWED_ACTION_RELEASES (CONTRIBUTING.md section 13)"
+            )
+            continue
+
+        reviewed_sha, reviewed_version = reviewed
+        if ref != reviewed_sha:
+            violations.append(
+                f"{source}:{entry.line} {action} must use the reviewed commit "
+                f"{reviewed_sha} for {reviewed_version}, got {ref!r}"
+            )
+        if comment_version is None:
             violations.append(
                 f"{source}:{entry.line} {action} needs a # vX.Y.Z comment, got {comment!r}"
+            )
+        elif comment_version != reviewed_version:
+            violations.append(
+                f"{source}:{entry.line} {action} the # {comment_version} comment does not "
+                f"match the reviewed release {reviewed_version} ({reviewed_sha})"
             )
     return violations
 
@@ -524,17 +549,22 @@ def _setup_python_violations(text: str, source: str) -> list[str]:
     sha = next(iter(shas))
     version = next(iter(versions))
 
-    reviewed = SETUP_PYTHON_REVIEWED_SHAS.get(sha)
+    reviewed = REVIEWED_ACTION_RELEASES.get("actions/setup-python")
     if reviewed is None:
+        return [
+            f"{source}: actions/setup-python has no reviewed release in REVIEWED_ACTION_RELEASES"
+        ]
+    reviewed_sha, reviewed_version = reviewed
+    if sha != reviewed_sha:
         return [
             f"{source}: setup-python commit {sha} is not a reviewed commit; "
             "if a newer version is intentional, add its SHA and version to "
-            "SETUP_PYTHON_REVIEWED_SHAS and SETUP_PYTHON_MIN_VERSION together"
+            "REVIEWED_ACTION_RELEASES in the same change"
         ]
-    if reviewed != version:
+    if reviewed_version != version:
         return [
             f"{source}: the # {version} comment does not match the reviewed "
-            f"setup-python commit {sha} ({reviewed}); the floor must be tied "
+            f"setup-python commit {sha} ({reviewed_version}); the floor must be tied "
             "to the commit, not the comment"
         ]
 
@@ -558,10 +588,9 @@ class TestWorkflowActionPinning:
         unknown = sorted(used - ALLOWED_ACTIONS)
         assert not unknown, (
             f"{workflow.name} uses actions outside the reviewed allowlist: {unknown}. "
-            "Add each new action to ALLOWED_ACTIONS in this test (CONTRIBUTING.md "
-            "section 13); bumping an allowed action needs no test change, except "
-            "actions/setup-python, whose reviewed SHA must be added to "
-            "SETUP_PYTHON_REVIEWED_SHAS in the same change."
+            "Add each new action to REVIEWED_ACTION_RELEASES with its reviewed SHA "
+            "and version in this test (CONTRIBUTING.md section 13); an action cannot "
+            "be allowlisted without a reviewed release."
         )
 
     def test_allowlist_matches_actions_used_by_the_workflows(self):
@@ -622,28 +651,37 @@ class TestWorkflowActionPinning:
         violations = _setup_python_violations(text, "negative.yml")
         assert any("must use one setup-python version comment" in v for v in violations), violations
 
-    def test_non_setup_python_comment_is_advisory_not_sha_bound(self):
-        """Only setup-python is SHA/version-bound by the policy test.
+    @pytest.mark.parametrize(
+        "action",
+        sorted(REVIEWED_ACTION_RELEASES),
+        ids=lambda value: value.split("/")[-1],
+    )
+    def test_every_allowlisted_action_sha_is_bound_to_the_reviewed_commit(self, action: str):
+        """A stale commit with a refreshed comment fails for every action."""
+        _, reviewed_version = REVIEWED_ACTION_RELEASES[action]
+        text = _workflow_with_steps(f"      - uses: {action}@{'0' * 40}  # {reviewed_version}")
+        violations = _action_violations(text, "negative.yml")
+        assert any("must use the reviewed commit" in v for v in violations), violations
 
-        A stale commit with a refreshed comment is not a violation for any
-        other allowlisted action: the test cannot resolve a tag to a commit,
-        so CONTRIBUTING.md section 13 makes the PR description inventory the
-        compensating control. The same mismatch on setup-python is rejected.
-        """
+    @pytest.mark.parametrize(
+        "action",
+        sorted(REVIEWED_ACTION_RELEASES),
+        ids=lambda value: value.split("/")[-1],
+    )
+    def test_every_allowlisted_action_comment_is_bound_to_the_reviewed_release(self, action: str):
+        """A refreshed comment on the reviewed commit fails when the version is stale."""
+        reviewed_sha, _ = REVIEWED_ACTION_RELEASES[action]
+        text = _workflow_with_steps(f"      - uses: {action}@{reviewed_sha}  # v0.0.0")
+        violations = _action_violations(text, "negative.yml")
+        assert any("does not match the reviewed release" in v for v in violations), violations
+
+    def test_stale_checkout_sha_with_refreshed_comment_is_rejected(self):
+        """Regression: a stale checkout SHA used to pass with a refreshed comment."""
         text = _workflow_with_steps(
             "      - uses: actions/checkout@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.1.0"
         )
-        assert _action_violations(text, "negative.yml") == [], (
-            "only actions/setup-python has a reviewed SHA map; the checkout "
-            "comment is advisory by design"
-        )
-        setup_python_text = _workflow_with_steps(
-            "      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.1.0"
-        )
-        assert any(
-            "is not a reviewed commit" in v
-            for v in _setup_python_violations(setup_python_text, "negative.yml")
-        ), "the same mismatch must still be rejected for actions/setup-python"
+        violations = _action_violations(text, "negative.yml")
+        assert any("must use the reviewed commit" in v for v in violations), violations
 
 
 class TestDependabotGrouping:
@@ -922,6 +960,12 @@ class TestDependencyGuidance:
         assert "weekly" in lowered
         for group in ("github-actions", "npm-dependencies", "uv-dependencies"):
             assert group in lowered, f"copilot instructions must document the {group} group"
+        assert "REVIEWED_ACTION_RELEASES" in text, (
+            "copilot instructions must document the per-action reviewed release map"
+        )
+        assert "advisory" not in lowered, (
+            "copilot instructions must not describe non-setup-python comments as advisory"
+        )
         assert "no pip ecosystem entry" in lowered, (
             "copilot instructions must explain why pip is deliberately not monitored"
         )
@@ -978,25 +1022,16 @@ class TestDependencyGuidance:
 
     def test_contributing_section_13_documents_the_action_allowlist_gate(self):
         section = _contributing_section_13()
-        assert "ALLOWED_ACTIONS" in section, (
-            "section 13 must document the allowlist review gate for new actions"
+        assert "REVIEWED_ACTION_RELEASES" in section, (
+            "section 13 must document the per-action reviewed release map"
         )
-        assert "does not require a test change" in section
-
-        # The blanket "no test change" claim must be scoped: actions/setup-python
-        # has a reviewed SHA map, so a bumped SHA must be added to it in the
-        # same change. An unscoped claim would contradict the gate.
-        scoped = _sentences_containing(section, ("does not require a test change",))
-        assert scoped, "section 13 must say when a bump needs no test change"
-        assert any("actions/setup-python" in sentence for sentence in scoped), (
-            "the no-test-change claim must exempt actions/setup-python, whose "
-            "reviewed SHA is added to SETUP_PYTHON_REVIEWED_SHAS"
+        # The map is the allowlist, so every SHA/version bump needs a test
+        # change; the old blanket "no test change" claim must not survive.
+        assert "does not require a test change" not in section, (
+            "section 13 must not claim a SHA/version bump needs no test change"
         )
-        assert "SETUP_PYTHON_REVIEWED_SHAS" in section, (
-            "section 13 must name the reviewed SHA map for actions/setup-python"
-        )
-        assert "advisory" in section, (
-            "section 13 must state that non-setup-python version comments are advisory"
+        assert "SETUP_PYTHON_MIN_VERSION" in section, (
+            "section 13 must name the setup-python floor the map is tied to"
         )
 
     def test_contributing_section_13_documents_applies_to_version_updates(self):
