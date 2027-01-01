@@ -20,7 +20,7 @@ import threading
 import types
 import uuid
 from collections import ChainMap, Counter, OrderedDict, UserDict, UserList, defaultdict, deque
-from collections.abc import Mapping, MutableMapping, MutableSequence, MutableSet
+from collections.abc import Iterator, Mapping, MutableMapping, MutableSequence, MutableSet
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
@@ -3007,6 +3007,32 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
     # ``_MUTABLE = build_dict()`` is just as shared as ``_MUTABLE = {}``.
     mutable_returning_functions: set[str] = set()
 
+    def default_expressions(args: ast.arguments) -> list[ast.expr]:
+        """Return *args* defaults, dropping the ``None`` keyword-only slots."""
+        return [default for default in (*args.defaults, *args.kw_defaults) if default is not None]
+
+    def default_has_mutable_default(value: ast.expr) -> bool:
+        """True when *value* (a lambda or function) binds a mutable default.
+
+        Defaults are evaluated once when the callable is created, so a mutable
+        default is shared state even though the callable itself is not a
+        container.  Without this, ``_F = lambda acc=[]: acc`` would escape
+        both the AST guard and a scan that only looks at values.
+        """
+        if isinstance(value, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef)):
+            return any(is_mutable_value(default) for default in default_expressions(value.args))
+        return False
+
+    def shared_value(value: ast.expr) -> bool:
+        """True when evaluating *value* in the enclosing scope creates shared state.
+
+        Immutable containers still count when they hold mutable state or a
+        callable with a mutable default, so a tuple is walked with
+        :func:`default_has_mutable_default` as well.  Without that,
+        ``_T = (lambda acc=[]: acc,)`` would escape the guard.
+        """
+        return is_mutable_value(value) or default_has_mutable_default(value)
+
     def is_mutable_value(value: ast.expr) -> bool:
         """True when *value* provably binds a mutable container here.
 
@@ -3020,8 +3046,9 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
         mutable.
         """
         if isinstance(value, ast.Tuple):
-            # A tuple of mutable containers still shares mutable state.
-            return any(is_mutable_value(element) for element in value.elts)
+            # A tuple of mutable containers still shares mutable state, and
+            # an element can itself be a callable with a mutable default.
+            return any(shared_value(element) for element in value.elts)
         if isinstance(value, mutable_containers):
             return True
         if isinstance(value, ast.Starred):
@@ -3092,7 +3119,7 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
         reachable through it.
         """
         if isinstance(target, ast.Name):
-            return [target.id] if is_mutable_value(value) else []
+            return [target.id] if shared_value(value) else []
         if isinstance(target, (ast.Tuple, ast.List)):
             if isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(target.elts):
                 names: list[str] = []
@@ -3107,7 +3134,7 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
             return assigned_names([target])
         # Attribute/subscript targets rebind shared state when the value is
         # mutable; a tuple/list target already handled the literal case above.
-        return [ast.unparse(target)] if is_mutable_value(value) else []
+        return [ast.unparse(target)] if shared_value(value) else []
 
     def mutable_names_for(value: ast.expr, targets: list[ast.expr]) -> list[str]:
         """Names in *targets* bound to mutable state by *value*.
@@ -3120,26 +3147,6 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
         for target in targets:
             names.extend(mutable_names_for_one(value, target))
         return names
-
-    def default_expressions(args: ast.arguments) -> list[ast.expr]:
-        """Return *args* defaults, dropping the ``None`` keyword-only slots."""
-        return [default for default in (*args.defaults, *args.kw_defaults) if default is not None]
-
-    def default_has_mutable_default(value: ast.expr) -> bool:
-        """True when *value* (a lambda or function) binds a mutable default.
-
-        Defaults are evaluated once when the callable is created, so a mutable
-        default is shared state even though the callable itself is not a
-        container.  Without this, ``_F = lambda acc=[]: acc`` would escape
-        both the AST guard and a scan that only looks at values.
-        """
-        if isinstance(value, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef)):
-            return any(is_mutable_value(default) for default in default_expressions(value.args))
-        return False
-
-    def shared_value(value: ast.expr) -> bool:
-        """True when evaluating *value* in the enclosing scope creates shared state."""
-        return is_mutable_value(value) or default_has_mutable_default(value)
 
     def collect_named_exprs(node: ast.AST) -> None:
         # Walrus assignments bind in the enclosing scope, so they
@@ -3160,11 +3167,12 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
     def iterable_binds_mutable(value: ast.expr) -> bool:
         """Whether a ``for`` target bound by *value* may be mutable."""
         if isinstance(value, ast.Call):
-            return is_mutable_value(value)
+            return shared_value(value)
         if isinstance(value, (ast.Tuple, ast.List, ast.Set)):
-            return any(is_mutable_value(element) for element in value.elts)
+            return any(shared_value(element) for element in value.elts)
         if isinstance(value, ast.Dict):
-            return any(is_mutable_value(element) for element in (*value.keys, *value.values))
+            elements = (*value.keys, *value.values)
+            return any(shared_value(element) for element in elements if element is not None)
         return False
 
     def check_scope(body: list[ast.stmt]) -> None:
@@ -3199,14 +3207,8 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
             else:
                 value = None
 
-            if isinstance(
-                value, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef)
-            ) and default_has_mutable_default(value):
-                # A lambda default is evaluated once in the enclosing scope,
-                # so it is shared state just like a module-level assignment.
-                found.extend(assigned_names(targets))
-            elif value is not None and (
-                is_mutable_value(value)
+            if value is not None and (
+                shared_value(value)
                 or (
                     # A tuple/list target bound by a non-sequence value (for
                     # example a call) has statically unknown arity: report
@@ -3419,6 +3421,14 @@ class TestProbeClass:
                 "\n_LAMBDA_MUTABLE = lambda acc=[]: acc\n",
                 "_LAMBDA_MUTABLE",
             ),
+            "lambda with mutable default in tuple": (
+                "\n_TUPLE_LAMBDA_MUTABLE = (lambda acc=[]: acc,)\n",
+                "_TUPLE_LAMBDA_MUTABLE",
+            ),
+            "class attribute lambda in tuple": (
+                "\nclass _TupleLambdaClass:\n    methods = (lambda acc=[]: acc,)\n",
+                "methods",
+            ),
             "starred unpacking": ("*LEAK, X = [], []\n", "LEAK"),
             "nested in if": ("\nif True:\n    NESTED_MUTABLE = set()\n", "NESTED_MUTABLE"),
             "walrus": ("\nif (SENTINEL_WALRUS := []):\n    pass\n", "SENTINEL_WALRUS"),
@@ -3480,6 +3490,14 @@ class TestProbeClass:
                 "\n_LAMBDA_IMMUTABLE = lambda acc=1: acc\n",
                 "_LAMBDA_IMMUTABLE",
             ),
+            "immutable lambda default in tuple": (
+                "\n_IMMUTABLE_TUPLE_LAMBDA = (lambda acc=1: acc,)\n",
+                "_IMMUTABLE_TUPLE_LAMBDA",
+            ),
+            "module pytestmark exemption": (
+                "\npytestmark = [pytest.mark.slow]\n",
+                "pytestmark",
+            ),
             "nested return does not mark helper mutable": (
                 "\ndef _outer():\n"
                 "    def _inner():\n"
@@ -3538,6 +3556,56 @@ class TestProbeClass:
                 isinstance(value, types.FunctionType)
                 and getattr(value, "__module__", None) == __name__
             )
+
+        def iter_nested_values(value: object, seen: set[int] | None = None) -> Iterator[object]:
+            """Yield *value* and every element nested inside containers.
+
+            A tuple is immutable but can hold mutable state or a callable
+            with a mutable default, so the walk descends into it instead of
+            judging the tuple itself.  ``seen`` breaks self-referential
+            containers.
+            """
+            if seen is None:
+                seen = set()
+            if id(value) in seen:
+                return
+            seen.add(id(value))
+            yield value
+            if isinstance(value, dict):
+                children: list[object] = [*value.keys(), *value.values()]
+            elif isinstance(value, (tuple, list, set, frozenset)):
+                children = list(value)
+            else:
+                return
+            for child in children:
+                yield from iter_nested_values(child, seen)
+
+        def nested_state_offenders(value: object) -> list[str]:
+            """Describe mutable state or shared defaults hidden in *value*."""
+            found: list[str] = []
+            for nested in iter_nested_values(value):
+                if is_mutable_runtime_value(nested):
+                    found.append("holds a mutable container")
+                elif isinstance(nested, types.FunctionType) and has_mutable_defaults(nested):
+                    found.append("binds a callable with a mutable default")
+            return found
+
+        def module_global_offenders(namespace: Mapping[str, object]) -> list[str]:
+            """Report mutable bindings in *namespace*.
+
+            ``pytestmark`` is exempt: pytest injects it on modules and test
+            classes to carry marks, and it holds marks, not shared state.
+            """
+            found: list[str] = []
+            for name, value in namespace.items():
+                if name.startswith("__"):
+                    continue
+                if name == "pytestmark":
+                    continue
+                found.extend(
+                    f"module global {name!r} {message}" for message in nested_state_offenders(value)
+                )
+            return found
 
         def collect_user_functions(
             namespace: Mapping[str, object], prefix: str
@@ -3614,15 +3682,34 @@ class TestProbeClass:
             "runtime defaults scan over-flagged immutable defaults"
         )
 
+        # Self-check: the walk must look inside immutable containers for
+        # mutable state and shared defaults, not just at the top-level
+        # binding, and must not over-flag immutable lambda defaults.
+        assert any(
+            is_mutable_runtime_value(child)
+            or (isinstance(child, types.FunctionType) and has_mutable_defaults(child))
+            for child in iter_nested_values((lambda acc=[]: acc,))
+        ), "runtime walk missed a mutable default nested in a tuple"
+        assert not any(
+            is_mutable_runtime_value(child)
+            or (isinstance(child, types.FunctionType) and has_mutable_defaults(child))
+            for child in iter_nested_values((lambda acc=1: acc,))
+        ), "runtime walk over-flagged an immutable lambda default in a tuple"
+        assert any(
+            is_mutable_runtime_value(child) for child in iter_nested_values(([], {"k": (1, 2)}))
+        ), "runtime walk missed a mutable container nested in a dict/tuple"
+
+        # Self-check: the module-global scan exempts ``pytestmark`` the same
+        # way the AST scanner does, while still reporting real mutable globals.
+        assert module_global_offenders({"pytestmark": [pytest.mark.skip], "BAD_MUTABLE": []}) == [
+            "module global 'BAD_MUTABLE' holds a mutable container"
+        ], "runtime module globals did not exempt pytestmark"
+
         for label, func in collect_user_functions(globals(), ""):
             if has_mutable_defaults(func):
                 offenders.append(f"{label} binds a mutable default")
 
-        for name, value in globals().items():
-            if name.startswith("__"):
-                continue
-            if is_mutable_runtime_value(value):
-                offenders.append(f"module global {name!r}")
+        offenders.extend(module_global_offenders(globals()))
 
         for class_name, value in globals().items():
             if not (isinstance(value, type) and value.__module__ == __name__):
@@ -3634,8 +3721,10 @@ class TestProbeClass:
                 # marks, not shared mutable state.
                 if attribute == "pytestmark":
                     continue
-                if is_mutable_runtime_value(attribute_value):
-                    offenders.append(f"class {class_name}.{attribute}")
+                offenders.extend(
+                    f"class {class_name}.{attribute} {message}"
+                    for message in nested_state_offenders(attribute_value)
+                )
 
         assert offenders == [], (
             "mutable container bound at module or class scope; "
