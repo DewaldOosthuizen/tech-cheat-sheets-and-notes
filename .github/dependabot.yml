@@ -4,6 +4,14 @@ updates:
     directory: /
     schedule:
       interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: "Etc/UTC"
+    groups:
+      github-actions:
+        applies-to: version-updates
+        patterns:
+          - "*"
     assignees:
       - DewaldOosthuizen
     labels:
@@ -13,21 +21,31 @@ updates:
     directory: /
     schedule:
       interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: "Etc/UTC"
     groups:
-      dev-dependencies:
+      npm-dependencies:
+        applies-to: version-updates
         patterns:
           - "*"
     assignees:
       - DewaldOosthuizen
     labels:
       - dependencies
-  - package-ecosystem: pip
+  # A uv PR changes uv.lock; if it touches the docs extra or a shared
+  # transitive dependency, regenerate requirements-docs.txt with
+  # `make update-docs-reqs` and commit it (CONTRIBUTING.md section 13).
+  - package-ecosystem: uv
     directory: /
     schedule:
       interval: weekly
-    target-branch: main
+      day: monday
+      time: "06:00"
+      timezone: "Etc/UTC"
     groups:
-      dev-dependencies:
+      uv-dependencies:
+        applies-to: version-updates
         patterns:
           - "*"
     assignees:
@@ -35,3 +53,10 @@ updates:
     labels:
       - dependencies
       - python
+  # No `pip` entry is configured on purpose. Dependabot's pip ecosystem also
+  # scans `pyproject.toml`, which the `uv` entry above already monitors, so a
+  # bump would open a duplicate PR touching `pyproject.toml` and the generated
+  # `requirements-docs.txt`. `uv.lock` is the single source of truth;
+  # `requirements-docs.txt` is regenerated from it by `make update-docs-reqs`
+  # and enforced by the `check-docs-deps` gate, so it must not be a Dependabot
+  # target either.

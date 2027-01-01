@@ -541,8 +541,10 @@ available.
 ### Drift detection
 
 A pytest test in `tests/test_docs_deps.py` compares the committed
-`requirements-docs.txt` against `uv export --extra docs --no-dev --no-header`
-output line-for-line (normalised). The test skips when `uv` is not on PATH.
+`requirements-docs.txt` against the gate's exact export command
+(`uv export --format requirements.txt --extra docs --no-dev --no-header
+--python 3.12`) output line-for-line (normalised). The test skips when
+`uv` is not on PATH.
 The `make check-docs-deps` target provides the same check without pytest.
 
 CI's `docs-build` job and Vercel's `buildCommand` both install from
@@ -560,23 +562,83 @@ for maximum compatibility.
 
 ## 13. Dependabot update strategy
 
-Dependabot monitors three ecosystems on a weekly schedule:
+Dependabot monitors three ecosystems on a weekly schedule (Mondays at
+06:00 UTC) with intentionally independent update groups:
 
-| Ecosystem       | Scope                                      | Grouping                  |
-|-----------------|--------------------------------------------|---------------------------|
-| `github-actions`| CI action versions in `.github/workflows/` | Individual PRs (no group) |
-| `npm`           | Node dev deps (`markdownlint-cli2`, `mmdc`) | Single grouped PR         |
-| `pip`           | Python dev deps (`ruff`, `pytest`, etc.)   | Single grouped PR         |
+| Ecosystem        | Scope                                      | Grouping |
+|-----------------|--------------------------------------------|----------|
+| `github-actions` | CI action versions in `.github/workflows/` | Grouped  |
+| `npm`            | All npm dev deps (currently `puppeteer`, `markdownlint-cli2`, `@mermaid-js/mermaid-cli`) | Grouped  |
+| `uv`             | Python/uv lock (`uv.lock`) and `pyproject.toml` | Grouped  |
 
-Both `npm` and `pip` bumps are batched into a single PR via a `groups: dev-dependencies`
-block with pattern `"*"` in `.github/dependabot.yml`. This prevents reviewer fatigue from
-a flood of individual version-bump PRs.
+The groups are named `github-actions`, `npm-dependencies`, and
+`uv-dependencies`. Each uses pattern `"*"`, and different ecosystems
+never share a group. This prevents reviewer fatigue from a flood of
+individual version-bump PRs.
 
-The `pip` entry additionally specifies `target-branch: main` to avoid branch-mismatch
-issues when the default branch resolution differs from the intended merge target.
+Each group also sets `applies-to: version-updates`, so security updates
+are not folded into version-bump PRs.
 
-Do not remove the `groups` or `target-branch` fields from `.github/dependabot.yml` during
-maintenance — their absence would revert to ungrouped, potentially noisy Dependabot PRs.
+There is deliberately no `pip` entry. Dependabot's pip ecosystem also
+scans `pyproject.toml`, which the `uv` entry already monitors, so a pip
+bump would open a duplicate PR that edits `pyproject.toml` and the
+generated `requirements-docs.txt`. `uv.lock` is the single source of
+truth, and `requirements-docs.txt` is generated from it by
+`make update-docs-reqs` and enforced by the `check-docs-deps` gate, so
+it must not be a Dependabot target either. The `uv` entry pins
+`directory: /`, which is the directory holding `uv.lock` and
+`pyproject.toml`.
+
+The monitored ecosystem list is closed: `github-actions`, `npm`, and `uv`
+are the only entries this repository configures. Adding a fourth ecosystem
+(for example `docker`) is a policy change, not a routine dependency bump:
+it must also extend the policy tables in
+`tests/test_workflow_dependency_policy.py` (`REQUIRED_ECOSYSTEMS`,
+`REQUIRED_GROUPS`, and `REQUIRED_LABELS`) and this section in the same
+change. Until then the gate rejects it with a message that names the
+closed list. A `pip` entry remains forbidden for the duplication reason
+above.
+
+A Dependabot `uv` PR changes `uv.lock`, but Dependabot cannot run
+`make update-docs-reqs`. If the bump touches the `docs` extra or a shared
+transitive dependency, `requirements-docs.txt` must be regenerated and
+committed in the same PR as the update; otherwise the `check-docs-deps` gate
+fails, because it diffs the committed file against the gate's exact export
+command, `uv export --format requirements.txt --extra docs --no-dev
+--no-header --python 3.12`. Run `make update-docs-reqs` and
+`make check-docs-deps` before merging so the regenerated file is committed
+in that same PR; use those targets rather than a manual `uv export` with a
+different interpreter or flag set.
+
+If a uv PR is merged without the regenerated file, open a follow-up PR that
+runs `make update-docs-reqs` and `make check-docs-deps` and commits the
+regenerated `requirements-docs.txt`.
+
+Adding a new third-party action to either workflow requires adding its
+`owner/repo` name together with its reviewed commit SHA and version to
+`REVIEWED_ACTION_RELEASES` in `tests/test_workflow_dependency_policy.py`.
+`ALLOWED_ACTIONS` is derived from that map, so an action cannot be
+allowlisted without a reviewed release. Bumping an existing action's SHA
+or version comment also requires a map update in the same change: the gate
+compares every `uses:` pin against the reviewed SHA and `# vX.Y.Z` token,
+so a stale commit wearing a refreshed comment fails for every action, not
+only `actions/setup-python`. `actions/setup-python` is additionally subject
+to the `SETUP_PYTHON_MIN_VERSION` floor, so a downgrade to an older release
+cannot be approved by editing the comment alone.
+
+Review the action inventory — every third-party action, its version comment,
+its commit SHA, and each `uses:` line — in the pull request description as
+the human record of the change; the policy test enforces the reviewed map.
+
+Do not remove the `groups` field from
+`.github/dependabot.yml` during maintenance — dropping it reverts to
+ungrouped, potentially noisy Dependabot PRs. Every entry pins
+`directory: /` so each monitor covers the repository root holding
+`uv.lock` and `pyproject.toml`.
+
+Do not add a `target-branch` key to any entry: every entry targets the
+repository's default branch (`main`), and the dependency-policy test rejects
+that key so an unintended ref cannot be introduced by a Dependabot PR.
 
 ## 14. Production releases
 
@@ -726,4 +788,18 @@ and failure.
 
 ## GitHub Actions Pinning Policy
 
-All GitHub Actions referenced in `.github/workflows/release.yml` must be pinned to a full-length (40-character hexadecimal) commit SHA with a readable version comment (for example `actions/checkout@<sha>  # v4.2.2`). Movable tags such as `@vX` or `@latest` are prohibited.
+All GitHub Actions referenced in `.github/workflows/pr-gate.yml` and
+`.github/workflows/release.yml` must be pinned to a full-length
+(40-character hexadecimal) commit SHA with a readable version comment,
+for example `actions/checkout@<40-character-sha>  # v7.0.1`. Movable tags
+such as `@vX` or `@latest` are prohibited.
+
+For every allowlisted action the commit SHA and `# vX.Y.Z` comment must
+match the reviewed pair in `REVIEWED_ACTION_RELEASES`, so a downgraded
+commit wearing a refreshed comment is rejected for every action, not just
+`actions/setup-python`. The action inventory in the pull request description
+is the human record of the change.
+
+Review the action inventory — every third-party action, its version
+comment, its commit SHA, and each `uses:` line — in the pull request
+description rather than duplicating a volatile version list in this guide.
