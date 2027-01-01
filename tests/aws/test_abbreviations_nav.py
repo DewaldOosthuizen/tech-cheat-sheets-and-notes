@@ -366,7 +366,7 @@ class TestAbbreviationContentUnescaping:
         _assert_hyphens_survive_unescaping(hyphenated)
 
     def test_hyphenated_entity_row_survives_unescaping(self) -> None:
-        """An entity in a hyphenated row must not fail the hyphen identity check."""
+        """An entity in a hyphenated row is decoded without rewriting hyphens."""
         text = (
             "| Abbreviation | Definition |\n"
             "| --- | --- |\n"
@@ -375,6 +375,16 @@ class TestAbbreviationContentUnescaping:
         )
         rows = _parse_abbrev_rows(text)
         _assert_hyphens_survive_unescaping(rows)
+        # The helper skips its full identity check for rows containing '&', so
+        # assert the decoded rows explicitly: entities become characters and
+        # hyphens are untouched.
+        assert [
+            (unescape_abbrev_text(abbrev), unescape_abbrev_text(definition))
+            for abbrev, definition in rows
+        ] == [
+            ("EC2-Classic&Linux", "EC2-Classic & S3"),
+            ("RDS", "RDS & S3"),
+        ]
 
     def test_entities_are_unescaped_in_fixture_rows(self):
         text = (
