@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import uuid
@@ -2953,9 +2954,9 @@ class TestRunContinuesAfterUnusableInput:
 class TestClassLifecycleScope:
     """Pins the documented class-scoped lifecycle convention (AC-1, AC-2).
 
-    AC-2 is demonstrated with a real class-scoped fixture that two tests share:
-    a function-scoped fixture would hand each test its own list, so the second
-    test would not see what the first wrote.
+    AC-2 is demonstrated twice: the active scope of the class-scoped fixture
+    is asserted directly, and a generated probe runs three tests that share a
+    class-scoped fixture, so changing it to function scope fails the probe.
     """
 
     @pytest.fixture(scope="class")
@@ -2963,25 +2964,81 @@ class TestClassLifecycleScope:
     def shared_state(cls):
         """Per-class setup shared by every test in this class.
 
-        Created once when the class is set up and passed to both tests below.
-        A function-scoped fixture would create a new list per test, so the
-        assertion in the second test would fail.
+        Created once when the class is set up and passed to the scope test
+        below.  A function-scoped fixture would create a new list per test,
+        so the scope assertion would see a different fixture definition.
         """
         return []
 
-    def test_first_test_writes_the_shared_state(self, shared_state):
-        shared_state.append("written by the first test")
+    def test_class_scoped_fixture_scope_is_class(self, shared_state, request):
+        """The active fixture definition for this test has class scope.
 
-    def test_second_test_sees_the_first_test_writes(self, shared_state):
-        assert shared_state == ["written by the first test"]
+        Reading the active fixturedef keeps this pin independent of execution
+        order, so selecting just this test (or running it under a random-order
+        plugin) still passes.
+        """
+        fixturedef = request._get_active_fixturedef("shared_state")
+        assert fixturedef.scope == "class"
+
+    def test_class_scoped_fixture_is_shared_across_tests(self, tmp_path):
+        """AC-2: a class-scoped fixture is shared by every test in the class.
+
+        A generated probe has three tests in one class and one class-scoped
+        fixture that appends to a counter on each setup; every test asserts
+        the counter still has one entry.  Function scope would make the third
+        test observe 3, so the probe fails if the fixture is not class-scoped.
+        Each test asserts the same single entry, so the probe is
+        order-independent and selecting any one of its tests still passes.
+        """
+        probe_dir = tmp_path / "probe"
+        probe_dir.mkdir()
+        probe_file = probe_dir / "test_probe_class_scope.py"
+        probe_file.write_text(
+            """\
+import pytest
+
+
+class TestProbeClass:
+    @pytest.fixture(scope="class")
+    @classmethod
+    def counter(cls):
+        cls._shared_state = getattr(cls, "_shared_state", [])
+        cls._shared_state.append(1)
+        return cls._shared_state
+
+    def test_first_sees_one(self, counter):
+        assert len(counter) == 1
+
+    def test_second_sees_one(self, counter):
+        assert len(counter) == 1
+
+    def test_third_sees_one(self, counter):
+        assert len(counter) == 1
+""",
+            encoding="utf-8",
+        )
+
+        result = subprocess.run(
+            [sys.executable, "-m", "pytest", str(probe_file), "-q", "-p", "no:cacheprovider"],
+            cwd=probe_dir,
+            capture_output=True,
+            text=True,
+        )
+
+        assert result.returncode == 0, result.stdout + result.stderr
 
     def test_no_mutable_module_or_class_level_state(self):
         """AC-1: module- and class-level names are immutable constants.
 
         Mutable containers bound at module or class scope would be shared
-        across tests.  In-function values are out of scope: every test gets
-        fresh locals, and setup that genuinely needs to be shared is declared
-        with a class-scoped fixture such as ``shared_state`` above.
+        across tests.  The AST check flags bindings it can prove are mutable;
+        attribute and subscript reads are not classified statically because
+        they may be immutable (``math.pi``) or mutable (``config.DEFAULT_STATE``),
+        so the runtime check below inspects the live module and classes for
+        actual list/dict/set/bytearray/array bindings.  In-function values are
+        out of scope: every test gets fresh locals, and setup that genuinely
+        needs to be shared is declared with a class-scoped fixture such as
+        ``shared_state`` above.
         """
         source = Path(__file__).read_text(encoding="utf-8")
         tree = ast.parse(source)
@@ -3006,6 +3063,8 @@ class TestClassLifecycleScope:
                 "UserDict",
                 "UserList",
                 "ChainMap",
+                "bytearray",
+                "array",
             }
         )
 
@@ -3030,7 +3089,17 @@ class TestClassLifecycleScope:
             mutable_returning_functions: set[str] = set()
 
             def is_mutable_value(value: ast.expr) -> bool:
-                """True when *value* can bind a mutable container at runtime."""
+                """True when *value* provably binds a mutable container here.
+
+                Attribute and subscript reads are deliberately not classified:
+                ``math.pi`` and ``('a', 'b')[0]`` are immutable while
+                ``config.DEFAULT_STATE`` may be mutable, and the AST alone
+                cannot tell them apart.  The runtime check below inspects the
+                live module/class values instead.  Calls to factories imported
+                from other modules have the same limit and are left to that
+                check, which fails when the resulting binding really is
+                mutable.
+                """
                 if isinstance(value, ast.Tuple):
                     # A tuple of mutable containers still shares mutable state.
                     return any(is_mutable_value(element) for element in value.elts)
@@ -3045,10 +3114,6 @@ class TestClassLifecycleScope:
                     else:
                         name = getattr(func, "attr", None)
                     return name in mutable_factories or name in mutable_returning_functions
-                if isinstance(value, (ast.Attribute, ast.Subscript)):
-                    # Not provably immutable (``config.DEFAULT_STATE``,
-                    # ``globals()["STATE"]``): treat any such binding as shared.
-                    return isinstance(value, (ast.Attribute, ast.Subscript))
                 return False
 
             for node in ast.walk(module_tree):
@@ -3072,6 +3137,11 @@ class TestClassLifecycleScope:
                         # ``*LEAK, X = [], []`` binds LEAK too; dropping it would
                         # miss a mutable container leaking through the star.
                         names.extend(assigned_names([target.value]))
+                    elif isinstance(target, (ast.Attribute, ast.Subscript)):
+                        # ``OBJ.attr = []`` / ``DICT["k"] = []`` rebind shared
+                        # state through an attribute or subscript; report the
+                        # target expression so the failure names it.
+                        names.append(ast.unparse(target))
                 return names
 
             def collect_named_exprs(node: ast.AST) -> None:
@@ -3110,17 +3180,38 @@ class TestClassLifecycleScope:
                         value, targets = statement.value, statement.targets
                     elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
                         value, targets = statement.value, [statement.target]
+                    elif isinstance(statement, ast.AugAssign):
+                        # ``_X += []`` rebinds or mutates the name; a mutable
+                        # right-hand side is shared state like any other.
+                        value = statement.value
+                        targets = [statement.target]
+                    elif isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        # Defaults are evaluated once in the enclosing scope, so
+                        # a mutable default is shared state just like a module
+                        # or class-level assignment.
+                        defaults = list(statement.args.defaults)
+                        defaults.extend(
+                            default for default in statement.args.kw_defaults if default is not None
+                        )
+                        if any(is_mutable_value(default) for default in defaults):
+                            found.append(statement.name)
+                        continue
                     elif isinstance(statement, (ast.For, ast.AsyncFor)):
                         # A for loop binds its target in the enclosing scope;
                         # only flag it when the iterable really yields mutable
                         # containers, not e.g. ``for x in [1, 2]``.
                         if iterable_binds_mutable(statement.iter):
                             found.extend(assigned_names([statement.target]))
+                        continue
                     else:
                         value = None
 
                     if value is not None and is_mutable_value(value):
-                        found.extend(assigned_names(targets))
+                        # ``pytestmark`` is a list of marks injected by pytest
+                        # on test classes; it is not shared test state.
+                        found.extend(
+                            name for name in assigned_names(targets) if name != "pytestmark"
+                        )
 
                     if not isinstance(
                         statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
@@ -3179,8 +3270,13 @@ class TestClassLifecycleScope:
                 "\ndef make_list():\n    return list()\n_HELPER_LIST = make_list()\n",
                 "_HELPER_LIST",
             ),
-            "attribute lookup": ("\n_MUTABLE = config.DEFAULT_STATE\n", "_MUTABLE"),
-            "globals lookup": ("\n_MUTABLE = globals()['STATE']\n", "_MUTABLE"),
+            "attribute target": ("\nOBJ.attr = []\n", "OBJ.attr"),
+            "subscript target": ("\nDICT['k'] = []\n", "DICT['k']"),
+            "augmented assignment": ("\n_X += []\n", "_X"),
+            "augmented assignment attribute": ("\nOBJ.attr += []\n", "OBJ.attr"),
+            "function default": ("\ndef _f(acc=[]):\n    pass\n", "_f"),
+            "bytearray factory": ("\n_B = bytearray()\n", "_B"),
+            "array factory": ("\n_A = array.array('i')\n", "_A"),
             "unpacked assignment": ("\nA, B = [], []\n", "A"),
             "starred unpacking": ("*LEAK, X = [], []\n", "LEAK"),
             "nested in if": ("\nif True:\n    NESTED_MUTABLE = set()\n", "NESTED_MUTABLE"),
@@ -3198,12 +3294,31 @@ class TestClassLifecycleScope:
             offenders = mutable_scope_assignments(ast.parse(source + suffix))
             assert expected in offenders, f"guard did not flag {label} ({expected!r})"
 
-        # The guard must not over-flag values that cannot be mutable, or the
-        # check would reject legitimate constants.
+        # The guard must not over-flag values that cannot be mutable, or
+        # values the AST cannot resolve (imported factories, which the runtime
+        # check covers when the binding really is mutable), or the pytestmark
+        # exemption.
         immutable_cases = {
             "tuple of strings": ("\n_IMMUTABLE_TUPLE = ('a', 'b')\n", "_IMMUTABLE_TUPLE"),
             "scalar": ("\n_IMMUTABLE_SCALAR = 1\n", "_IMMUTABLE_SCALAR"),
             "immutable iterable": ("\nfor SCALAR in [1, 2]:\n    pass\n", "SCALAR"),
+            "immutable attribute read": (
+                "\n_IMMUTABLE_ATTR = math.pi\n",
+                "_IMMUTABLE_ATTR",
+            ),
+            "immutable subscript read": (
+                "\n_IMMUTABLE_ITEM = ('a', 'b')[0]\n",
+                "_IMMUTABLE_ITEM",
+            ),
+            "immutable function default": ("\ndef _f(acc=1):\n    pass\n", "_f"),
+            "pytestmark exemption": (
+                "\nclass _SentinelMarks:\n    pytestmark = [pytest.mark.slow]\n",
+                "pytestmark",
+            ),
+            "imported factory (AST limit, runtime covers)": (
+                "\nfrom helpers import make_list\n_IMPORTED_MUTABLE = make_list()\n",
+                "_IMPORTED_MUTABLE",
+            ),
         }
         for label, (suffix, name) in immutable_cases.items():
             offenders = mutable_scope_assignments(ast.parse(source + suffix))
@@ -3213,15 +3328,22 @@ class TestClassLifecycleScope:
         """AC-1 (runtime): the live module and classes hold no mutable state.
 
         The AST scan cannot classify every expression (an attribute lookup or
-        a subscript is only provable by running the module).  This inspects
-        the imported module itself, so a binding the AST cannot explain still
-        fails instead of slipping through.
+        a subscript is only provable by running the module), so this inspects
+        the imported module itself.  It also covers the mutable types the
+        AST factory list handles explicitly (bytearray, array.array).
         """
         offenders: list[str] = []
+
+        def is_mutable_runtime_value(value: object) -> bool:
+            if isinstance(value, (list, dict, set, bytearray)):
+                return True
+            # array.array is not a list/dict/set subclass.
+            return type(value).__module__ == "array" and type(value).__name__ == "array"
+
         for name, value in globals().items():
             if name.startswith("__"):
                 continue
-            if isinstance(value, (list, dict, set)):
+            if is_mutable_runtime_value(value):
                 offenders.append(f"module global {name!r}")
 
         for class_name, value in globals().items():
@@ -3234,7 +3356,7 @@ class TestClassLifecycleScope:
                 # marks, not shared mutable state.
                 if attribute == "pytestmark":
                     continue
-                if isinstance(attribute_value, (list, dict, set)):
+                if is_mutable_runtime_value(attribute_value):
                     offenders.append(f"class {class_name}.{attribute}")
 
         assert offenders == [], (

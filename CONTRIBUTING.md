@@ -368,8 +368,12 @@ implicit shared setup: every test gets fresh per-test resources (`tmp_path`,
 explicitly with a class-scoped fixture so its lifetime is the class rather
 than the test, and keep module-level names read-only constants. A fixture
 defined directly in a class must be bound to the class, so combine
-`@pytest.fixture(scope="class")` with `@classmethod`; a fixture that omits
-`@classmethod`/`self` fails collection with "invalid method signature":
+`@pytest.fixture(scope="class")` with `@classmethod`. Without `@classmethod`,
+pytest 9.2 still collects the test and passes, but emits a
+`PytestRemovedIn10Warning` ("Class-scoped fixtures defined as instance methods
+are deprecated"); the instance-method form is removed in pytest 10, so declare
+it as a `@classmethod` (below `@pytest.fixture`) to keep the class-wide
+lifetime on a supported form:
 
 ```python
 class TestSomething:
