@@ -566,7 +566,7 @@ Dependabot monitors three ecosystems on a weekly schedule (Mondays at
 | Ecosystem        | Scope                                      | Grouping |
 |-----------------|--------------------------------------------|----------|
 | `github-actions` | CI action versions in `.github/workflows/` | Grouped  |
-| `npm`            | Node dev deps (`markdownlint-cli2`, `mmdc`) | Grouped  |
+| `npm`            | All npm dev deps (currently `puppeteer`, `markdownlint-cli2`, `@mermaid-js/mermaid-cli`) | Grouped  |
 | `uv`             | Python/uv lock (`uv.lock`) and `pyproject.toml` | Grouped  |
 
 The groups are named `github-actions`, `npm-dependencies`, and
@@ -611,6 +611,10 @@ Do not remove the `groups` field from
 ungrouped, potentially noisy Dependabot PRs. Every entry pins
 `directory: /` so each monitor covers the repository root holding
 `uv.lock` and `pyproject.toml`.
+
+Do not add a `target-branch` key to any entry: every entry targets the
+repository's default branch (`main`), and the dependency-policy test rejects
+that key so an unintended ref cannot be introduced by a Dependabot PR.
 
 ## 14. Production releases
 

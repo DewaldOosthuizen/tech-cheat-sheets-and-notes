@@ -3,8 +3,8 @@
 Covers:
   - every third-party ``uses:`` reference in every workflow is pinned to a
     40-character commit SHA with a readable ``# vX.Y.Z`` version comment
-  - ``actions/setup-python`` is on v7.1.0 or newer in every workflow that
-    uses it
+  - ``actions/setup-python`` is pinned to a reviewed v7.1.0-or-newer commit
+    in every workflow that uses it (the comment alone is not trusted)
   - every action used by the workflows is in the reviewed allowlist
   - Dependabot has weekly, independently grouped entries for GitHub Actions,
     npm, and uv. There is deliberately no pip entry: its ecosystem would also
@@ -31,6 +31,15 @@ COPILOT_INSTRUCTIONS = REPO_ROOT / ".github" / "copilot-instructions.md"
 CONTRIBUTING = REPO_ROOT / "CONTRIBUTING.md"
 
 SETUP_PYTHON_MIN_VERSION = (7, 1, 0)
+
+# Reviewed setup-python commits keyed by SHA, with the version comment each
+# commit must carry. The floor is enforced against this map, never against
+# the free-form comment alone, so a downgraded SHA with a refreshed
+# "# v7.1.0" comment fails. Raising the floor requires adding the new SHA
+# here and bumping SETUP_PYTHON_MIN_VERSION in the same change.
+SETUP_PYTHON_REVIEWED_SHAS = {
+    "6d4fd22b20465ccc0f7354476588e8df7c9ca0e0": "v7.1.0",
+}
 
 # Actions the maintainers have reviewed for pinning. Bumping an action's SHA or
 # version comment requires no test change; adding a *new* action requires an
@@ -339,8 +348,8 @@ def _dependabot_violations(text: str, source: str = ".github/dependabot.yml") ->
         target_branch = entry.get("target-branch")
         if target_branch is not None:
             violations.append(
-                f"{source}: 'target-branch' is not configured in the reviewed "
-                f"dependabot.yml, found {target_branch!r}"
+                f"{source}: 'target-branch' is forbidden; every entry must target "
+                f"the default branch (main), found {target_branch!r}"
             )
         groups = entry.get("groups", {})
         if not isinstance(groups, dict):
@@ -434,6 +443,55 @@ def _contributing_section_13() -> str:
     return " ".join(section.split("## 14.", 1)[0].split())
 
 
+def _setup_python_violations(text: str, source: str) -> list[str]:
+    """Return setup-python floor violations in ``text``.
+
+    The floor is checked against the reviewed commit SHA, and the ``# vX.Y.Z``
+    comment must name the version that SHA actually carries. Checking only the
+    comment would let a downgraded SHA pass with a refreshed comment.
+    """
+    refs = [
+        (entry.line, entry.value.partition("@")[2], _comment_on_line(text, entry.line))
+        for entry in _uses_entries(text, source)
+        if _action_name(entry.value) == "actions/setup-python" and "@" in entry.value
+    ]
+    if not refs:
+        return [f"{source}: must reference actions/setup-python"]
+
+    shas = {sha for _, sha, _ in refs}
+    versions = {comment for _, _, comment in refs}
+    if len(shas) != 1:
+        return [f"{source}: must pin setup-python to one SHA, found {sorted(shas)}"]
+    if len(versions) != 1:
+        return [f"{source}: must use one setup-python version comment, found {versions!r}"]
+
+    sha = next(iter(shas))
+    version = next(iter(versions))
+    if version is None or not re.fullmatch(r"v\d+\.\d+\.\d+", version):
+        return [
+            f"{source}: every setup-python reference needs a # vX.Y.Z comment, found {versions!r}"
+        ]
+
+    reviewed = SETUP_PYTHON_REVIEWED_SHAS.get(sha)
+    if reviewed is None:
+        return [
+            f"{source}: setup-python commit {sha} is not a reviewed commit; "
+            "if a newer version is intentional, add its SHA and version to "
+            "SETUP_PYTHON_REVIEWED_SHAS and SETUP_PYTHON_MIN_VERSION together"
+        ]
+    if reviewed != version:
+        return [
+            f"{source}: the # {version} comment does not match the reviewed "
+            f"setup-python commit {sha} ({reviewed}); the floor must be tied "
+            "to the commit, not the comment"
+        ]
+
+    parsed = tuple(int(part) for part in version[1:].split("."))
+    if parsed < SETUP_PYTHON_MIN_VERSION:
+        return [f"{source}: actions/setup-python must be v7.1.0 or newer, found {version}"]
+    return []
+
+
 class TestWorkflowActionPinning:
     """Every workflow pins every third-party action to a full SHA."""
 
@@ -475,30 +533,23 @@ class TestWorkflowActionPinning:
 
     @pytest.mark.parametrize("workflow", SETUP_PYTHON_WORKFLOWS, ids=lambda path: path.name)
     def test_setup_python_is_pinned_to_v7_1_0_or_newer(self, workflow: Path):
-        text = workflow.read_text(encoding="utf-8")
-        refs = [
-            (entry.line, entry.value.partition("@")[2], _comment_on_line(text, entry.line))
-            for entry in _uses_entries(text, workflow.name)
-            if _action_name(entry.value) == "actions/setup-python" and "@" in entry.value
-        ]
-        assert refs, f"{workflow.name} must reference actions/setup-python"
-        shas = {ref for _, ref, _ in refs}
-        versions = {comment for _, _, comment in refs}
-        assert len(shas) == 1, (
-            f"{workflow.name} must pin setup-python to one SHA, found {sorted(shas)}"
+        violations = _setup_python_violations(workflow.read_text(encoding="utf-8"), workflow.name)
+        assert violations == [], "\n".join(violations)
+
+    def test_setup_python_floor_is_tied_to_the_commit_not_the_comment(self):
+        """A v7.0.0 SHA wearing a v7.1.0 comment must not pass the floor."""
+        text = _workflow_with_steps(
+            "      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.1.0"
         )
-        assert len(versions) == 1, (
-            f"{workflow.name} must use one setup-python version comment, found {versions!r}"
+        violations = _setup_python_violations(text, "negative.yml")
+        assert any("is not a reviewed commit" in v for v in violations), violations
+
+    def test_setup_python_comment_must_match_the_reviewed_commit(self):
+        text = _workflow_with_steps(
+            "      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.0.0"
         )
-        version = next(iter(versions))
-        assert version is not None and re.fullmatch(r"v\d+\.\d+\.\d+", version), (
-            f"{workflow.name}: every setup-python reference needs a # vX.Y.Z comment, "
-            f"found {versions!r}"
-        )
-        parsed = tuple(int(part) for part in version[1:].split("."))
-        assert parsed >= SETUP_PYTHON_MIN_VERSION, (
-            f"{workflow.name}: actions/setup-python must be v7.1.0 or newer, found {version}"
-        )
+        violations = _setup_python_violations(text, "negative.yml")
+        assert any("does not match the reviewed" in v for v in violations), violations
 
 
 class TestDependabotGrouping:
@@ -698,7 +749,7 @@ class TestPolicyRejectsInvalidInput:
         violations = _dependabot_violations(
             _dependabot_text_with(ecosystem, **{"target-branch": "main"})
         )
-        assert any("'target-branch' is not configured" in v for v in violations), violations
+        assert any("'target-branch' is forbidden" in v for v in violations), violations
 
 
 def _sentences_containing(section: str, needles: tuple[str, ...]) -> list[str]:
@@ -826,4 +877,27 @@ class TestDependencyGuidance:
         )
         assert "dev-dependencies" not in section, (
             "section 13 must not describe a pip dev-dependencies group that no longer exists"
+        )
+
+    def test_guidance_documents_target_branch_is_forbidden(self):
+        contributing = _contributing_section_13()
+        assert "target-branch" in contributing, (
+            "section 13 must state that target-branch is not used"
+        )
+        assert "default branch" in contributing
+        copilot = " ".join(COPILOT_INSTRUCTIONS.read_text(encoding="utf-8").split())
+        assert "target-branch" in copilot, (
+            "copilot instructions must state that target-branch is not used"
+        )
+        assert "default branch" in copilot
+
+    def test_copilot_instructions_require_same_pr_docs_regeneration(self):
+        text = " ".join(COPILOT_INSTRUCTIONS.read_text(encoding="utf-8").split())
+        related = _sentences_containing(text, ("make update-docs-reqs", "requirements-docs.txt"))
+        assert any(
+            "same pr" in sentence.lower() and "requirements-docs.txt" in sentence.lower()
+            for sentence in related
+        ), (
+            "copilot instructions must require the regenerated requirements-docs.txt "
+            "in the same PR as a uv update; found: " + " ".join(related)
         )

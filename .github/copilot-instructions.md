@@ -196,6 +196,13 @@ pip bump would open a duplicate PR. `uv.lock` is the source of truth and
 `requirements-docs.txt` is generated from it by `make update-docs-reqs`
 and enforced by the `check-docs-deps` gate.
 
+If a uv PR touches the `docs` extra or a shared transitive dependency, run
+`make update-docs-reqs` and commit the regenerated `requirements-docs.txt`
+in the same PR; otherwise `check-docs-deps` fails.
+
+Do not add a `target-branch` key either: every entry targets the default
+branch (`main`).
+
 npm updates must respect the current Node engine and peer requirements.
 For example, `puppeteer@26.3.0` requires Node >=22.12 and conflicts with
 `@mermaid-js/mermaid-cli@12.2.0`'s Puppeteer `^25.0.0` peer range, so do
