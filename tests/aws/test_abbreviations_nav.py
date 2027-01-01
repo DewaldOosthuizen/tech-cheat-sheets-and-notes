@@ -312,6 +312,39 @@ def _abbreviation_diff_message(actual: list[str], expected: list[str]) -> str:
     )
 
 
+def _assert_hyphens_survive_unescaping(rows: list[tuple[str, str]]) -> None:
+    """Assert that unescaping preserves hyphens and entity-free text.
+
+    Full equality is only asserted for rows without ``&`` because an entity
+    legitimately changes the text. Every row, entity-free or not, is checked
+    per cell for hyphen preservation so an entity cannot mask a hyphen rewrite.
+
+    Args:
+        rows: ``(abbreviation, definition)`` pairs to check.
+    """
+
+    def hyphen_count(text: str) -> int:
+        return text.count("-")
+
+    for abbrev, definition in rows:
+        unescaped_abbrev = unescape_abbrev_text(abbrev)
+        unescaped_definition = unescape_abbrev_text(definition)
+        for label, raw, normalised in (
+            ("abbreviation", abbrev, unescaped_abbrev),
+            ("definition", definition, unescaped_definition),
+        ):
+            assert hyphen_count(normalised) == hyphen_count(raw), (
+                f"Unescaping {label} changed the hyphen count: "
+                f"{raw.count('-')} -> {normalised.count('-')} in {raw!r} -> {normalised!r}"
+            )
+        if "&" not in abbrev and "&" not in definition:
+            assert (unescaped_abbrev, unescaped_definition) == (abbrev, definition), (
+                "Unescaping entity-free hyphenated content changed it: "
+                f"{abbrev!r}/{definition!r} -> "
+                f"{unescaped_abbrev!r}/{unescaped_definition!r}"
+            )
+
+
 class TestAbbreviationContentUnescaping:
     """The stored table keeps its hyphens and unescapes its entities."""
 
@@ -330,14 +363,18 @@ class TestAbbreviationContentUnescaping:
             if "-" in abbrev or "-" in definition
         ]
         assert hyphenated, "Expected hyphenated table content to exercise the hyphen rule"
-        normalised = [
-            (unescape_abbrev_text(abbrev), unescape_abbrev_text(definition))
-            for abbrev, definition in hyphenated
-        ]
-        assert normalised == hyphenated, (
-            "Unescaping rewrote hyphens in table content; hyphens must be preserved "
-            "while HTML entities are unescaped"
+        _assert_hyphens_survive_unescaping(hyphenated)
+
+    def test_hyphenated_entity_row_survives_unescaping(self) -> None:
+        """An entity in a hyphenated row must not fail the hyphen identity check."""
+        text = (
+            "| Abbreviation | Definition |\n"
+            "| --- | --- |\n"
+            "| EC2-Classic&amp;Linux | EC2-Classic &amp; S3 |\n"
+            "| RDS | RDS &amp; S3 |\n"
         )
+        rows = _parse_abbrev_rows(text)
+        _assert_hyphens_survive_unescaping(rows)
 
     def test_entities_are_unescaped_in_fixture_rows(self):
         text = (
