@@ -6,6 +6,7 @@ before anything is read), ``path_utils.is_regular_file`` semantics, and the
 mmdc output cleanup and degenerate-SVG messages in ``mermaid_validation.py``.
 """
 
+import array
 import ast
 import ctypes
 import errno
@@ -17,6 +18,8 @@ import sys
 import tempfile
 import threading
 import uuid
+from collections import ChainMap, Counter, OrderedDict, UserDict, UserList, deque
+from collections.abc import MutableMapping, MutableSequence, MutableSet
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
@@ -2979,6 +2982,10 @@ class TestClassLifecycleScope:
         """
         fixturedef = request._get_active_fixturedef("shared_state")
         assert fixturedef.scope == "class"
+        # Scope alone is not enough: an instance method also reports "class"
+        # but runs per test instance (and emits PytestRemovedIn10Warning).
+        # Pin the classmethod binding so removing the decorator fails here.
+        assert fixturedef.func.__self__ is TestClassLifecycleScope
 
     def test_class_scoped_fixture_is_shared_across_tests(self, tmp_path):
         """AC-2: a class-scoped fixture is shared by every test in the class.
@@ -3116,15 +3123,34 @@ class TestProbeClass:
                     return name in mutable_factories or name in mutable_returning_functions
                 return False
 
+            def direct_return_values(
+                function: ast.FunctionDef | ast.AsyncFunctionDef,
+            ) -> list[ast.expr]:
+                """Return values from *function* itself, ignoring nested scopes.
+
+                A nested helper that returns a list must not make its parent
+                look mutable-returning: only values returned directly by the
+                function are shared when that function is called.
+                """
+                values: list[ast.expr] = []
+                stack: list[ast.AST] = list(function.body)
+                while stack:
+                    node = stack.pop()
+                    if isinstance(
+                        node,
+                        (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
+                    ):
+                        continue
+                    if isinstance(node, ast.Return) and node.value is not None:
+                        values.append(node.value)
+                    stack.extend(ast.iter_child_nodes(node))
+                return values
+
             for node in ast.walk(module_tree):
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    returns = [
-                        statement.value
-                        for statement in ast.walk(node)
-                        if isinstance(statement, ast.Return) and statement.value is not None
-                    ]
-                    if any(is_mutable_value(value) for value in returns):
-                        mutable_returning_functions.add(node.name)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+                    is_mutable_value(value) for value in direct_return_values(node)
+                ):
+                    mutable_returning_functions.add(node.name)
 
             def assigned_names(targets: list[ast.expr]) -> list[str]:
                 names: list[str] = []
@@ -3225,7 +3251,7 @@ class TestProbeClass:
                     if isinstance(statement, (ast.If, ast.For, ast.AsyncFor, ast.While)):
                         check_scope(statement.body)
                         check_scope(statement.orelse)
-                    elif isinstance(statement, ast.Try):
+                    elif isinstance(statement, (ast.Try, ast.TryStar)):
                         check_scope(statement.body)
                         check_scope(statement.orelse)
                         check_scope(statement.finalbody)
@@ -3240,9 +3266,31 @@ class TestProbeClass:
                                 collect_named_exprs(case.guard)
 
             check_scope(module_tree.body)
-            for node in ast.walk(module_tree):
-                if isinstance(node, ast.ClassDef):
-                    check_scope(node.body)
+
+            def class_defs_in_scope(body: list[ast.stmt]) -> list[ast.ClassDef]:
+                """Class definitions bound in the scope of *body*.
+
+                Functions and lambdas are skipped wholesale: a class defined
+                inside one is local to that call, not shared module/class
+                state.  Compound statements are descended into because their
+                bodies still bind names in the enclosing scope, and nested
+                classes are class-level names too.
+                """
+                classes: list[ast.ClassDef] = []
+                stack: list[ast.AST] = list(body)
+                while stack:
+                    node = stack.pop()
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                        continue
+                    if isinstance(node, ast.ClassDef):
+                        classes.append(node)
+                        stack.extend(ast.iter_child_nodes(node))
+                        continue
+                    stack.extend(ast.iter_child_nodes(node))
+                return classes
+
+            for class_node in class_defs_in_scope(module_tree.body):
+                check_scope(class_node.body)
             return list(dict.fromkeys(found))
 
         assert mutable_scope_assignments(tree) == [], (
@@ -3289,6 +3337,10 @@ class TestProbeClass:
                 "\nmatch []:\n    case _:\n        MATCH_MUTABLE = set()\n",
                 "MATCH_MUTABLE",
             ),
+            "try/except* block": (
+                "\ntry:\n    TRYSTAR_MUTABLE = []\nexcept* ValueError:\n    pass\n",
+                "TRYSTAR_MUTABLE",
+            ),
         }
         for label, (suffix, expected) in cases.items():
             offenders = mutable_scope_assignments(ast.parse(source + suffix))
@@ -3319,6 +3371,18 @@ class TestProbeClass:
                 "\nfrom helpers import make_list\n_IMPORTED_MUTABLE = make_list()\n",
                 "_IMPORTED_MUTABLE",
             ),
+            "nested return does not mark helper mutable": (
+                "\ndef _outer():\n"
+                "    def _inner():\n"
+                "        return []\n"
+                "    return None\n"
+                "\n_IMMUTABLE_HELPER = _outer()\n",
+                "_IMMUTABLE_HELPER",
+            ),
+            "class nested in a function is local": (
+                "\ndef _make():\n    class _Local:\n        LOCAL_TABLE = {}\n    return _Local\n",
+                "LOCAL_TABLE",
+            ),
         }
         for label, (suffix, name) in immutable_cases.items():
             offenders = mutable_scope_assignments(ast.parse(source + suffix))
@@ -3329,16 +3393,44 @@ class TestProbeClass:
 
         The AST scan cannot classify every expression (an attribute lookup or
         a subscript is only provable by running the module), so this inspects
-        the imported module itself.  It also covers the mutable types the
-        AST factory list handles explicitly (bytearray, array.array).
+        the imported module itself.  It covers every mutable container type
+        in the AST factory list through the ``collections.abc`` ABCs.
         """
         offenders: list[str] = []
 
         def is_mutable_runtime_value(value: object) -> bool:
-            if isinstance(value, (list, dict, set, bytearray)):
-                return True
-            # array.array is not a list/dict/set subclass.
-            return type(value).__module__ == "array" and type(value).__name__ == "array"
+            # The ABCs cover list/dict/set/bytearray/array.array plus every
+            # collections container the AST factory list names (deque,
+            # OrderedDict, Counter, UserDict, UserList, ChainMap).
+            return isinstance(
+                value,
+                (MutableMapping, MutableSequence, MutableSet, bytearray),
+            )
+
+        # Self-check: the runtime classifier must cover every mutable type
+        # the AST factory list names, not just the builtin trio.  Without
+        # this, a deque/OrderedDict binding could slip through both checks.
+        for label, sample in {
+            "list": [],
+            "dict": {},
+            "set": set(),
+            "bytearray": bytearray(),
+            "array": array.array("i"),
+            "deque": deque(),
+            "OrderedDict": OrderedDict(),
+            "Counter": Counter(),
+            "UserDict": UserDict(),
+            "UserList": UserList(),
+            "ChainMap": ChainMap(),
+        }.items():
+            assert is_mutable_runtime_value(sample), f"runtime check missed {label}"
+        for label, immutable in {
+            "tuple": (1, 2),
+            "str": "text",
+            "range": range(3),
+            "frozenset": frozenset({1}),
+        }.items():
+            assert not is_mutable_runtime_value(immutable), f"runtime check over-flagged {label}"
 
         for name, value in globals().items():
             if name.startswith("__"):
