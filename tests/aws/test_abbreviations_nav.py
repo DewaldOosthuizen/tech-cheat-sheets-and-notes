@@ -10,7 +10,7 @@ Verifies that:
 
 import pytest
 import yaml
-from conftest import REPO_ROOT, normalise_abbrev_text
+from conftest import REPO_ROOT, unescape_abbrev_text
 
 AWS_ABBREV_MD = REPO_ROOT / "docs" / "aws" / "files" / "abbreviations" / "abbreviations.md"
 MKDOCS_YML = REPO_ROOT / "mkdocs.yml"
@@ -68,8 +68,8 @@ def aws_exams_text():
 # ── AWS abbreviations file tests ─────────────────────────────────────────────
 
 
-class TestAbbreviationTextNormalisation:
-    """Abbreviation text must be unescaped without rewriting hyphens."""
+class TestAbbreviationUnescaping:
+    """Abbreviation text is unescaped without rewriting hyphens."""
 
     @pytest.mark.parametrize(
         ("raw", "expected"),
@@ -81,8 +81,54 @@ class TestAbbreviationTextNormalisation:
             ("EC2-Classic &amp; S3", "EC2-Classic & S3"),
         ],
     )
-    def test_hyphens_and_entities_round_trip(self, raw: str, expected: str) -> None:
-        assert normalise_abbrev_text(raw) == expected
+    def test_unescape_preserves_hyphens_and_entities(self, raw: str, expected: str) -> None:
+        assert unescape_abbrev_text(raw) == expected
+
+
+def _parse_abbrev_rows(text: str) -> list[tuple[str, str]]:
+    """Return ``(abbreviation, definition)`` pairs from the abbreviations table.
+
+    Args:
+        text: The contents of the AWS abbreviations Markdown file.
+
+    Returns:
+        One ``(abbreviation, definition)`` pair per data row, in file order.
+    """
+    rows = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if len(cells) != 2:
+            continue
+        if cells[0] == "---" and cells[1] == "---":
+            continue
+        if cells[0].lower() == "abbreviation":
+            continue
+        rows.append((cells[0], cells[1]))
+    return rows
+
+
+class TestAbbreviationContentUnescaping:
+    """The stored abbreviations table must survive unescaping unchanged."""
+
+    def test_parsed_table_is_unchanged_by_unescaping(self, aws_abbrev_text):
+        rows = _parse_abbrev_rows(aws_abbrev_text)
+        assert len(rows) >= 10, f"Expected at least 10 abbreviation rows, got {len(rows)}"
+        normalised = [
+            (unescape_abbrev_text(abbrev), unescape_abbrev_text(definition))
+            for abbrev, definition in rows
+        ]
+        assert normalised == rows, (
+            "Unescaping changed abbreviation table content; hyphens and entities "
+            "must be preserved verbatim"
+        )
+
+    def test_abbrevs_stay_sorted_after_unescaping(self, aws_abbrev_text):
+        rows = _parse_abbrev_rows(aws_abbrev_text)
+        abbrevs = [unescape_abbrev_text(abbrev) for abbrev, _ in rows]
+        assert abbrevs == sorted(abbrevs), f"Abbreviations are not sorted: {abbrevs}"
 
 
 class TestAwsAbbreviationsFileExists:

@@ -70,12 +70,14 @@ def assert_text_not_contains(text: str, unexpected: str) -> None:
     assert unexpected not in text, f"Expected text not to contain {unexpected!r}"
 
 
-def normalise_abbrev_text(text: str) -> str:
-    """Normalise abbreviation text by unescaping HTML entities.
+def unescape_abbrev_text(text: str) -> str:
+    """Unescape HTML entities in abbreviation text without rewriting hyphens.
 
-    Entities are unescaped before any comparison. Hyphens are deliberately
-    never replaced with spaces, so hyphenated terms such as ``EC2-Classic``
-    survive normalisation intact.
+    Entities are converted to their characters before comparison. Hyphens are
+    deliberately never replaced with spaces, so hyphenated terms such as
+    ``EC2-Classic`` survive unescaping intact. This helper performs no Unicode
+    normalisation (``unicodedata.normalize``) or whitespace collapsing; call
+    that explicitly if a caller needs it.
 
     Args:
         text: The raw abbreviation text, possibly containing HTML entities.
