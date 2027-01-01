@@ -579,6 +579,21 @@ The `pip` entry additionally specifies `target-branch: main` to avoid
 branch-mismatch issues when the default branch resolution differs from
 the intended merge target.
 
+A Dependabot `uv` PR changes `uv.lock`, but Dependabot cannot run
+`make update-docs-reqs`. If the bump touches the `docs` extra or a shared
+transitive dependency, `requirements-docs.txt` must be regenerated and
+committed with the update; otherwise the `check-docs-deps` gate fails,
+because it diffs the committed file against
+`uv export --extra docs --no-dev`. After merging a uv PR that changes
+`uv.lock`, run `make update-docs-reqs` and `make check-docs-deps` and commit
+the regenerated `requirements-docs.txt`.
+
+Adding a new third-party action to either workflow requires adding its
+`owner/repo` name to `ALLOWED_ACTIONS` in
+`tests/test_workflow_dependency_policy.py`. Bumping an existing action's SHA
+or version comment does not require a test change; the allowlist is the
+review gate that catches an unpinned or unreviewed action.
+
 Do not remove the `groups` or `target-branch` fields from
 `.github/dependabot.yml` during maintenance — their absence would
 revert to ungrouped, potentially noisy Dependabot PRs.

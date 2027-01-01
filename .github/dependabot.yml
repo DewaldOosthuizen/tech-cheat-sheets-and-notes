@@ -33,6 +33,9 @@ updates:
       - DewaldOosthuizen
     labels:
       - dependencies
+  # A uv PR changes uv.lock; if it touches the docs extra or a shared
+  # transitive dependency, regenerate requirements-docs.txt with
+  # `make update-docs-reqs` and commit it (CONTRIBUTING.md section 13).
   - package-ecosystem: uv
     directory: /
     schedule:
