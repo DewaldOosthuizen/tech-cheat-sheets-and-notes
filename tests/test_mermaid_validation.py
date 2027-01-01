@@ -18,7 +18,7 @@ import sys
 import tempfile
 import threading
 import uuid
-from collections import ChainMap, Counter, OrderedDict, UserDict, UserList, deque
+from collections import ChainMap, Counter, OrderedDict, UserDict, UserList, defaultdict, deque
 from collections.abc import MutableMapping, MutableSequence, MutableSet
 from functools import partial
 from pathlib import Path
@@ -2954,6 +2954,249 @@ class TestRunContinuesAfterUnusableInput:
         assert captured.out.count("Found 1 mermaid diagram(s) in") == 1
 
 
+def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
+    """Return names bound to mutable containers at module or class scope.
+
+    Shared by the AC-1 assertions so the scanner is importable and unit
+    testable on its own instead of being nested inside the test method.
+    """
+    mutable_containers = (
+        ast.List,
+        ast.Dict,
+        ast.Set,
+        ast.ListComp,
+        ast.DictComp,
+        ast.SetComp,
+    )
+    mutable_factories = frozenset(
+        {
+            "dict",
+            "set",
+            "list",
+            "defaultdict",
+            "OrderedDict",
+            "Counter",
+            "deque",
+            "UserDict",
+            "UserList",
+            "ChainMap",
+            "bytearray",
+            "array",
+        }
+    )
+    found: list[str] = []
+
+    # Aliases such as ``from collections import defaultdict as _DD``
+    # still refer to a mutable factory.  A plain ``import`` cannot bind
+    # a factory to its own name (``import collections.defaultdict as
+    # _DD`` binds the submodule, not the factory), so the
+    # ``from ... import`` form is the only alias form to track; an
+    # attribute call such as ``_COLL.defaultdict()`` is classified by
+    # its attribute name below.
+    factory_aliases: dict[str, str] = {}
+    for node in ast.walk(module_tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "collections":
+            for alias in node.names:
+                if alias.name in mutable_factories:
+                    factory_aliases[alias.asname or alias.name] = alias.name
+
+    # Helpers defined in this module that hand back a mutable container:
+    # ``_MUTABLE = build_dict()`` is just as shared as ``_MUTABLE = {}``.
+    mutable_returning_functions: set[str] = set()
+
+    def is_mutable_value(value: ast.expr) -> bool:
+        """True when *value* provably binds a mutable container here.
+
+        Attribute and subscript reads are deliberately not classified:
+        ``math.pi`` and ``('a', 'b')[0]`` are immutable while
+        ``config.DEFAULT_STATE`` may be mutable, and the AST alone
+        cannot tell them apart.  The runtime check below inspects the
+        live module/class values instead.  Calls to factories imported
+        from other modules have the same limit and are left to that
+        check, which fails when the resulting binding really is
+        mutable.
+        """
+        if isinstance(value, ast.Tuple):
+            # A tuple of mutable containers still shares mutable state.
+            return any(is_mutable_value(element) for element in value.elts)
+        if isinstance(value, mutable_containers):
+            return True
+        if isinstance(value, ast.Starred):
+            return is_mutable_value(value.value)
+        if isinstance(value, ast.Call):
+            func = value.func
+            if isinstance(func, ast.Name):
+                name = factory_aliases.get(func.id, func.id)
+            else:
+                name = getattr(func, "attr", None)
+            return name in mutable_factories or name in mutable_returning_functions
+        return False
+
+    def direct_return_values(
+        function: ast.FunctionDef | ast.AsyncFunctionDef,
+    ) -> list[ast.expr]:
+        """Return values from *function* itself, ignoring nested scopes.
+
+        A nested helper that returns a list must not make its parent
+        look mutable-returning: only values returned directly by the
+        function are shared when that function is called.
+        """
+        values: list[ast.expr] = []
+        stack: list[ast.AST] = list(function.body)
+        while stack:
+            node = stack.pop()
+            if isinstance(
+                node,
+                (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
+            ):
+                continue
+            if isinstance(node, ast.Return) and node.value is not None:
+                values.append(node.value)
+            stack.extend(ast.iter_child_nodes(node))
+        return values
+
+    for node in ast.walk(module_tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+            is_mutable_value(value) for value in direct_return_values(node)
+        ):
+            mutable_returning_functions.add(node.name)
+
+    def assigned_names(targets: list[ast.expr]) -> list[str]:
+        names: list[str] = []
+        for target in targets:
+            if isinstance(target, ast.Name):
+                names.append(target.id)
+            elif isinstance(target, (ast.Tuple, ast.List)):
+                names.extend(assigned_names(target.elts))
+            elif isinstance(target, ast.Starred):
+                # ``*LEAK, X = [], []`` binds LEAK too; dropping it would
+                # miss a mutable container leaking through the star.
+                names.extend(assigned_names([target.value]))
+            elif isinstance(target, (ast.Attribute, ast.Subscript)):
+                # ``OBJ.attr = []`` / ``DICT["k"] = []`` rebind shared
+                # state through an attribute or subscript; report the
+                # target expression so the failure names it.
+                names.append(ast.unparse(target))
+        return names
+
+    def collect_named_exprs(node: ast.AST) -> None:
+        # Walrus assignments bind in the enclosing scope, so they
+        # count like an ordinary assignment.  Descend without entering
+        # nested function/class bodies: those names are local.
+        stack = [node]
+        while stack:
+            current = stack.pop()
+            if isinstance(
+                current,
+                (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
+            ):
+                continue
+            if isinstance(current, ast.NamedExpr) and is_mutable_value(current.value):
+                found.append(current.target.id)
+            stack.extend(ast.iter_child_nodes(current))
+
+    def iterable_binds_mutable(value: ast.expr) -> bool:
+        """Whether a ``for`` target bound by *value* may be mutable."""
+        if isinstance(value, ast.Call):
+            return is_mutable_value(value)
+        if isinstance(value, (ast.Tuple, ast.List, ast.Set)):
+            return any(is_mutable_value(element) for element in value.elts)
+        if isinstance(value, ast.Dict):
+            return any(is_mutable_value(element) for element in (*value.keys, *value.values))
+        return False
+
+    def check_scope(body: list[ast.stmt]) -> None:
+        for statement in body:
+            value: ast.expr | None = None
+            targets: list[ast.expr] = []
+            if isinstance(statement, ast.Assign):
+                value, targets = statement.value, statement.targets
+            elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+                value, targets = statement.value, [statement.target]
+            elif isinstance(statement, ast.AugAssign):
+                # ``_X += []`` rebinds or mutates the name; a mutable
+                # right-hand side is shared state like any other.
+                value = statement.value
+                targets = [statement.target]
+            elif isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                # Defaults are evaluated once in the enclosing scope, so
+                # a mutable default is shared state just like a module
+                # or class-level assignment.
+                defaults = list(statement.args.defaults)
+                defaults.extend(
+                    default for default in statement.args.kw_defaults if default is not None
+                )
+                if any(is_mutable_value(default) for default in defaults):
+                    found.append(statement.name)
+                continue
+            elif isinstance(statement, (ast.For, ast.AsyncFor)):
+                # A for loop binds its target in the enclosing scope;
+                # only flag it when the iterable really yields mutable
+                # containers, not e.g. ``for x in [1, 2]``.
+                if iterable_binds_mutable(statement.iter):
+                    found.extend(assigned_names([statement.target]))
+                continue
+            else:
+                value = None
+
+            if value is not None and is_mutable_value(value):
+                # ``pytestmark`` is a list of marks injected by pytest
+                # on test classes; it is not shared test state.
+                found.extend(name for name in assigned_names(targets) if name != "pytestmark")
+
+            if not isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                collect_named_exprs(statement)
+
+        # Nested blocks bind names in this scope too: an assignment
+        # inside an if/try/for/with/match at module or class level is
+        # visible to every test just like a top-level one.
+        for statement in body:
+            if isinstance(statement, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+                check_scope(statement.body)
+                check_scope(statement.orelse)
+            elif isinstance(statement, (ast.Try, ast.TryStar)):
+                check_scope(statement.body)
+                check_scope(statement.orelse)
+                check_scope(statement.finalbody)
+                for handler in statement.handlers:
+                    check_scope(handler.body)
+            elif isinstance(statement, (ast.With, ast.AsyncWith)):
+                check_scope(statement.body)
+            elif isinstance(statement, ast.Match):
+                for case in statement.cases:
+                    check_scope(case.body)
+                    if case.guard is not None:
+                        collect_named_exprs(case.guard)
+
+    check_scope(module_tree.body)
+
+    def class_defs_in_scope(body: list[ast.stmt]) -> list[ast.ClassDef]:
+        """Class definitions bound in the scope of *body*.
+
+        Functions and lambdas are skipped wholesale: a class defined
+        inside one is local to that call, not shared module/class
+        state.  Compound statements are descended into because their
+        bodies still bind names in the enclosing scope, and nested
+        classes are class-level names too.
+        """
+        classes: list[ast.ClassDef] = []
+        stack: list[ast.AST] = list(body)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue
+            if isinstance(node, ast.ClassDef):
+                classes.append(node)
+                stack.extend(ast.iter_child_nodes(node))
+                continue
+            stack.extend(ast.iter_child_nodes(node))
+        return classes
+
+    for class_node in class_defs_in_scope(module_tree.body):
+        check_scope(class_node.body)
+    return list(dict.fromkeys(found))
+
+
 class TestClassLifecycleScope:
     """Pins the documented class-scoped lifecycle convention (AC-1, AC-2).
 
@@ -3050,250 +3293,7 @@ class TestProbeClass:
         source = Path(__file__).read_text(encoding="utf-8")
         tree = ast.parse(source)
 
-        mutable_containers = (
-            ast.List,
-            ast.Dict,
-            ast.Set,
-            ast.ListComp,
-            ast.DictComp,
-            ast.SetComp,
-        )
-        mutable_factories = frozenset(
-            {
-                "dict",
-                "set",
-                "list",
-                "defaultdict",
-                "OrderedDict",
-                "Counter",
-                "deque",
-                "UserDict",
-                "UserList",
-                "ChainMap",
-                "bytearray",
-                "array",
-            }
-        )
-
-        def mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
-            found: list[str] = []
-
-            # Aliases such as ``from collections import defaultdict as _DD``
-            # still refer to a mutable factory.
-            factory_aliases: dict[str, str] = {}
-            for node in ast.walk(module_tree):
-                if isinstance(node, ast.ImportFrom) and node.module == "collections":
-                    for alias in node.names:
-                        if alias.name in mutable_factories:
-                            factory_aliases[alias.asname or alias.name] = alias.name
-                elif isinstance(node, ast.Import):
-                    for alias in node.names:
-                        if alias.asname and alias.asname in mutable_factories:
-                            factory_aliases[alias.asname] = alias.name
-
-            # Helpers defined in this module that hand back a mutable container:
-            # ``_MUTABLE = build_dict()`` is just as shared as ``_MUTABLE = {}``.
-            mutable_returning_functions: set[str] = set()
-
-            def is_mutable_value(value: ast.expr) -> bool:
-                """True when *value* provably binds a mutable container here.
-
-                Attribute and subscript reads are deliberately not classified:
-                ``math.pi`` and ``('a', 'b')[0]`` are immutable while
-                ``config.DEFAULT_STATE`` may be mutable, and the AST alone
-                cannot tell them apart.  The runtime check below inspects the
-                live module/class values instead.  Calls to factories imported
-                from other modules have the same limit and are left to that
-                check, which fails when the resulting binding really is
-                mutable.
-                """
-                if isinstance(value, ast.Tuple):
-                    # A tuple of mutable containers still shares mutable state.
-                    return any(is_mutable_value(element) for element in value.elts)
-                if isinstance(value, mutable_containers):
-                    return True
-                if isinstance(value, ast.Starred):
-                    return is_mutable_value(value.value)
-                if isinstance(value, ast.Call):
-                    func = value.func
-                    if isinstance(func, ast.Name):
-                        name = factory_aliases.get(func.id, func.id)
-                    else:
-                        name = getattr(func, "attr", None)
-                    return name in mutable_factories or name in mutable_returning_functions
-                return False
-
-            def direct_return_values(
-                function: ast.FunctionDef | ast.AsyncFunctionDef,
-            ) -> list[ast.expr]:
-                """Return values from *function* itself, ignoring nested scopes.
-
-                A nested helper that returns a list must not make its parent
-                look mutable-returning: only values returned directly by the
-                function are shared when that function is called.
-                """
-                values: list[ast.expr] = []
-                stack: list[ast.AST] = list(function.body)
-                while stack:
-                    node = stack.pop()
-                    if isinstance(
-                        node,
-                        (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
-                    ):
-                        continue
-                    if isinstance(node, ast.Return) and node.value is not None:
-                        values.append(node.value)
-                    stack.extend(ast.iter_child_nodes(node))
-                return values
-
-            for node in ast.walk(module_tree):
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
-                    is_mutable_value(value) for value in direct_return_values(node)
-                ):
-                    mutable_returning_functions.add(node.name)
-
-            def assigned_names(targets: list[ast.expr]) -> list[str]:
-                names: list[str] = []
-                for target in targets:
-                    if isinstance(target, ast.Name):
-                        names.append(target.id)
-                    elif isinstance(target, (ast.Tuple, ast.List)):
-                        names.extend(assigned_names(target.elts))
-                    elif isinstance(target, ast.Starred):
-                        # ``*LEAK, X = [], []`` binds LEAK too; dropping it would
-                        # miss a mutable container leaking through the star.
-                        names.extend(assigned_names([target.value]))
-                    elif isinstance(target, (ast.Attribute, ast.Subscript)):
-                        # ``OBJ.attr = []`` / ``DICT["k"] = []`` rebind shared
-                        # state through an attribute or subscript; report the
-                        # target expression so the failure names it.
-                        names.append(ast.unparse(target))
-                return names
-
-            def collect_named_exprs(node: ast.AST) -> None:
-                # Walrus assignments bind in the enclosing scope, so they
-                # count like an ordinary assignment.  Descend without entering
-                # nested function/class bodies: those names are local.
-                stack = [node]
-                while stack:
-                    current = stack.pop()
-                    if isinstance(
-                        current,
-                        (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
-                    ):
-                        continue
-                    if isinstance(current, ast.NamedExpr) and is_mutable_value(current.value):
-                        found.append(current.target.id)
-                    stack.extend(ast.iter_child_nodes(current))
-
-            def iterable_binds_mutable(value: ast.expr) -> bool:
-                """Whether a ``for`` target bound by *value* may be mutable."""
-                if isinstance(value, ast.Call):
-                    return is_mutable_value(value)
-                if isinstance(value, (ast.Tuple, ast.List, ast.Set)):
-                    return any(is_mutable_value(element) for element in value.elts)
-                if isinstance(value, ast.Dict):
-                    return any(
-                        is_mutable_value(element) for element in (*value.keys, *value.values)
-                    )
-                return False
-
-            def check_scope(body: list[ast.stmt]) -> None:
-                for statement in body:
-                    value: ast.expr | None = None
-                    targets: list[ast.expr] = []
-                    if isinstance(statement, ast.Assign):
-                        value, targets = statement.value, statement.targets
-                    elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
-                        value, targets = statement.value, [statement.target]
-                    elif isinstance(statement, ast.AugAssign):
-                        # ``_X += []`` rebinds or mutates the name; a mutable
-                        # right-hand side is shared state like any other.
-                        value = statement.value
-                        targets = [statement.target]
-                    elif isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        # Defaults are evaluated once in the enclosing scope, so
-                        # a mutable default is shared state just like a module
-                        # or class-level assignment.
-                        defaults = list(statement.args.defaults)
-                        defaults.extend(
-                            default for default in statement.args.kw_defaults if default is not None
-                        )
-                        if any(is_mutable_value(default) for default in defaults):
-                            found.append(statement.name)
-                        continue
-                    elif isinstance(statement, (ast.For, ast.AsyncFor)):
-                        # A for loop binds its target in the enclosing scope;
-                        # only flag it when the iterable really yields mutable
-                        # containers, not e.g. ``for x in [1, 2]``.
-                        if iterable_binds_mutable(statement.iter):
-                            found.extend(assigned_names([statement.target]))
-                        continue
-                    else:
-                        value = None
-
-                    if value is not None and is_mutable_value(value):
-                        # ``pytestmark`` is a list of marks injected by pytest
-                        # on test classes; it is not shared test state.
-                        found.extend(
-                            name for name in assigned_names(targets) if name != "pytestmark"
-                        )
-
-                    if not isinstance(
-                        statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-                    ):
-                        collect_named_exprs(statement)
-
-                # Nested blocks bind names in this scope too: an assignment
-                # inside an if/try/for/with/match at module or class level is
-                # visible to every test just like a top-level one.
-                for statement in body:
-                    if isinstance(statement, (ast.If, ast.For, ast.AsyncFor, ast.While)):
-                        check_scope(statement.body)
-                        check_scope(statement.orelse)
-                    elif isinstance(statement, (ast.Try, ast.TryStar)):
-                        check_scope(statement.body)
-                        check_scope(statement.orelse)
-                        check_scope(statement.finalbody)
-                        for handler in statement.handlers:
-                            check_scope(handler.body)
-                    elif isinstance(statement, (ast.With, ast.AsyncWith)):
-                        check_scope(statement.body)
-                    elif isinstance(statement, ast.Match):
-                        for case in statement.cases:
-                            check_scope(case.body)
-                            if case.guard is not None:
-                                collect_named_exprs(case.guard)
-
-            check_scope(module_tree.body)
-
-            def class_defs_in_scope(body: list[ast.stmt]) -> list[ast.ClassDef]:
-                """Class definitions bound in the scope of *body*.
-
-                Functions and lambdas are skipped wholesale: a class defined
-                inside one is local to that call, not shared module/class
-                state.  Compound statements are descended into because their
-                bodies still bind names in the enclosing scope, and nested
-                classes are class-level names too.
-                """
-                classes: list[ast.ClassDef] = []
-                stack: list[ast.AST] = list(body)
-                while stack:
-                    node = stack.pop()
-                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                        continue
-                    if isinstance(node, ast.ClassDef):
-                        classes.append(node)
-                        stack.extend(ast.iter_child_nodes(node))
-                        continue
-                    stack.extend(ast.iter_child_nodes(node))
-                return classes
-
-            for class_node in class_defs_in_scope(module_tree.body):
-                check_scope(class_node.body)
-            return list(dict.fromkeys(found))
-
-        assert mutable_scope_assignments(tree) == [], (
+        assert _mutable_scope_assignments(tree) == [], (
             "mutable container bound at module or class scope; "
             "module-level names are read-only constants"
         )
@@ -3333,6 +3333,10 @@ class TestProbeClass:
                 "\ndef make_list():\n    return []\n\nfor SENTINEL_FOR in make_list():\n    pass\n",
                 "SENTINEL_FOR",
             ),
+            "attribute factory after module import": (
+                "\nimport collections as _COLL\n_ATTR_FACTORY = _COLL.defaultdict(list)\n",
+                "_ATTR_FACTORY",
+            ),
             "match block": (
                 "\nmatch []:\n    case _:\n        MATCH_MUTABLE = set()\n",
                 "MATCH_MUTABLE",
@@ -3343,7 +3347,7 @@ class TestProbeClass:
             ),
         }
         for label, (suffix, expected) in cases.items():
-            offenders = mutable_scope_assignments(ast.parse(source + suffix))
+            offenders = _mutable_scope_assignments(ast.parse(source + suffix))
             assert expected in offenders, f"guard did not flag {label} ({expected!r})"
 
         # The guard must not over-flag values that cannot be mutable, or
@@ -3371,6 +3375,10 @@ class TestProbeClass:
                 "\nfrom helpers import make_list\n_IMPORTED_MUTABLE = make_list()\n",
                 "_IMPORTED_MUTABLE",
             ),
+            "module import is not a factory": (
+                "\nimport collections.defaultdict as _DD\n_IMMUTABLE_MODULE = _DD\n",
+                "_IMMUTABLE_MODULE",
+            ),
             "nested return does not mark helper mutable": (
                 "\ndef _outer():\n"
                 "    def _inner():\n"
@@ -3385,7 +3393,7 @@ class TestProbeClass:
             ),
         }
         for label, (suffix, name) in immutable_cases.items():
-            offenders = mutable_scope_assignments(ast.parse(source + suffix))
+            offenders = _mutable_scope_assignments(ast.parse(source + suffix))
             assert name not in offenders, f"guard over-flagged {label} ({name!r})"
 
     def test_no_mutable_runtime_module_or_class_state(self):
@@ -3401,7 +3409,9 @@ class TestProbeClass:
         def is_mutable_runtime_value(value: object) -> bool:
             # The ABCs cover list/dict/set/bytearray/array.array plus every
             # collections container the AST factory list names (deque,
-            # OrderedDict, Counter, UserDict, UserList, ChainMap).
+            # OrderedDict, Counter, UserDict, UserList, ChainMap,
+            # defaultdict — a dict subclass, so MutableMapping covers it;
+            # the self-check above pins that explicitly).
             return isinstance(
                 value,
                 (MutableMapping, MutableSequence, MutableSet, bytearray),
@@ -3409,7 +3419,8 @@ class TestProbeClass:
 
         # Self-check: the runtime classifier must cover every mutable type
         # the AST factory list names, not just the builtin trio.  Without
-        # this, a deque/OrderedDict binding could slip through both checks.
+        # this, a deque/OrderedDict/defaultdict binding could slip through
+        # both checks.
         for label, sample in {
             "list": [],
             "dict": {},
@@ -3422,6 +3433,7 @@ class TestProbeClass:
             "UserDict": UserDict(),
             "UserList": UserList(),
             "ChainMap": ChainMap(),
+            "defaultdict": defaultdict(list),
         }.items():
             assert is_mutable_runtime_value(sample), f"runtime check missed {label}"
         for label, immutable in {

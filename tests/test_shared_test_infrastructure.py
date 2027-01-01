@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import conftest
+import pytest
 import validate_mermaid
 
 TEST_MERMAID_VALIDATION = Path(__file__).parent / "test_mermaid_validation.py"
@@ -188,6 +189,72 @@ class TestMermaidValidationBootstrapOwnership:
     def test_local_import_guard_allows_only_the_top_level_import(self):
         assert _local_import_lines("import sys\n", "sys") == []
         assert _local_import_lines("from sys import path\n", "sys") == []
+
+    @pytest.mark.parametrize(
+        "label, source, expected",
+        [
+            (
+                "if/else",
+                "import sys\n\nif True:\n    import sys\nelse:\n    from sys import path\n",
+                [4, 6],
+            ),
+            (
+                "try/except/finally",
+                "import sys\n\n"
+                "try:\n"
+                "    import sys\n"
+                "except ImportError:\n"
+                "    from sys import path\n"
+                "finally:\n"
+                "    import sys\n",
+                [4, 6, 8],
+            ),
+            (
+                "for/else",
+                "import sys\n\nfor _ in ():\n    import sys\nelse:\n    from sys import path\n",
+                [4, 6],
+            ),
+            (
+                "with/match",
+                "import sys\n\n"
+                "with open('x') as handle:\n"
+                "    import sys\n"
+                "\n"
+                "match 1:\n"
+                "    case 1:\n"
+                "        from sys import path\n",
+                [4, 8],
+            ),
+            (
+                "nested in a function",
+                "import sys\n\n"
+                "def helper():\n"
+                "    if True:\n"
+                "        import sys\n"
+                "    try:\n"
+                "        from sys import path\n"
+                "    finally:\n"
+                "        import sys\n",
+                [5, 7, 9],
+            ),
+            (
+                "compound block importing another module",
+                "import sys\n\nif True:\n    import os\n",
+                [],
+            ),
+        ],
+    )
+    def test_local_import_guard_catches_compound_statement_blocks(self, label, source, expected):
+        """Imports nested in compound statements are local rebindings.
+
+        The helper documents that imports nested in functions, classes or
+        compound statements are reported, so each recursion branch is pinned
+        here: if/else, try/except with finally, for/else, with and match,
+        plus the same branches nested inside a function.  The last case is a
+        negative control: a compound block that imports a different module
+        must not be reported.
+        """
+        assert sorted(_local_import_lines(source, "sys")) == sorted(expected), label
 
     def test_sys_path_guard_catches_assignments_deletions_and_aliases(self):
         source = (
