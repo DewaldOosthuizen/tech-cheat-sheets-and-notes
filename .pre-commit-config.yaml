@@ -8,7 +8,7 @@ repos:
         args: [scripts/, tests/]
 
   - repo: https://github.com/DavidAnson/markdownlint-cli2
-    rev: v0.17.2
+    rev: v0.25.0
     hooks:
       - id: markdownlint-cli2
         files: ^(docs/.*\.md|README\.md|AGENTS\.md|CONTRIBUTING\.md)$
