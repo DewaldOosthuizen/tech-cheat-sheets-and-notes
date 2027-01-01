@@ -599,8 +599,11 @@ or version comment does not require a test change; the allowlist is the
 review gate that catches an unpinned or unreviewed action.
 
 Do not remove the `groups` or `target-branch` fields from
-`.github/dependabot.yml` during maintenance — their absence would
-revert to ungrouped, potentially noisy Dependabot PRs.
+`.github/dependabot.yml` during maintenance — dropping `groups` reverts to
+ungrouped, potentially noisy Dependabot PRs, and dropping `target-branch`
+lets pip updates open against an unexpected base branch. Every entry also
+pins `directory: /` so each monitor covers the repository root holding
+`uv.lock` and `requirements-docs.txt`.
 
 ## 14. Production releases
 

@@ -46,6 +46,17 @@ WORKFLOWS = (PR_GATE, RELEASE)
 LOCAL_ACTION_PREFIXES = ("./", "docker://")
 
 REQUIRED_ECOSYSTEMS = ("github-actions", "npm", "uv", "pip")
+REQUIRED_DIRECTORY = "/"
+REQUIRED_PIP_TARGET_BRANCH = "main"
+_SAME_PR_MARKERS = ("same PR", "same pull request", "same commit")
+_POST_MERGE_MARKERS = (
+    "follow-up",
+    "follow up",
+    "merged without",
+    "after merge",
+    "after the merge",
+)
+_MERGE_CONDITION_MARKERS = ("merged", "after merge", "after the merge", "post-merge")
 REQUIRED_SCHEDULE = {
     "interval": "weekly",
     "day": "monday",
@@ -259,6 +270,17 @@ def _dependabot_violations(text: str, source: str = ".github/dependabot.yml") ->
                         f"{source}: {ecosystem} schedule must set {key}: {expected!r}, "
                         f"found {schedule.get(key)!r}"
                     )
+        if entry.get("directory") != REQUIRED_DIRECTORY:
+            violations.append(
+                f"{source}: {ecosystem} must declare 'directory: {REQUIRED_DIRECTORY}', "
+                f"found {entry.get('directory')!r}"
+            )
+        target_branch = entry.get("target-branch")
+        if ecosystem == "pip" and target_branch != REQUIRED_PIP_TARGET_BRANCH:
+            violations.append(
+                f"{source}: pip must retain 'target-branch: {REQUIRED_PIP_TARGET_BRANCH}', "
+                f"found {target_branch!r}"
+            )
         groups = entry.get("groups", {})
         if not isinstance(groups, dict):
             violations.append(f"{source}: {ecosystem} 'groups' must be a mapping")
@@ -333,6 +355,14 @@ def _dependabot_text_with_extra_ecosystem(ecosystem: str = "cargo") -> str:
     config["updates"].append(
         {"package-ecosystem": ecosystem, "directory": "/", "schedule": {"interval": "weekly"}}
     )
+    return yaml.safe_dump(config, sort_keys=False)
+
+
+def _dependabot_text_without_key(ecosystem: str, key: str) -> str:
+    """Return a copy of the real Dependabot config with one entry key removed."""
+    config = yaml.safe_load(DEPENDABOT_TEXT)
+    entry = next(item for item in config["updates"] if item["package-ecosystem"] == ecosystem)
+    entry.pop(key, None)
     return yaml.safe_dump(config, sort_keys=False)
 
 
@@ -519,6 +549,33 @@ class TestPolicyRejectsInvalidInput:
         violations = _dependabot_violations(_dependabot_text_with(ecosystem, labels=labels))
         assert any("must retain the labels" in v for v in violations), violations
 
+    @pytest.mark.parametrize("ecosystem", REQUIRED_ECOSYSTEMS, ids=lambda value: value)
+    def test_dependabot_rejects_wrong_directory(self, ecosystem: str):
+        violations = _dependabot_violations(_dependabot_text_with(ecosystem, directory="/docs"))
+        assert any(f"{ecosystem} must declare 'directory: /'" in v for v in violations), violations
+
+    @pytest.mark.parametrize("ecosystem", REQUIRED_ECOSYSTEMS, ids=lambda value: value)
+    def test_dependabot_rejects_missing_directory(self, ecosystem: str):
+        violations = _dependabot_violations(_dependabot_text_without_key(ecosystem, "directory"))
+        assert any(f"{ecosystem} must declare 'directory: /'" in v for v in violations), violations
+
+    def test_dependabot_rejects_wrong_pip_target_branch(self):
+        violations = _dependabot_violations(
+            _dependabot_text_with("pip", **{"target-branch": "develop"})
+        )
+        assert any("pip must retain 'target-branch: main'" in v for v in violations), violations
+
+    def test_dependabot_rejects_missing_pip_target_branch(self):
+        violations = _dependabot_violations(_dependabot_text_without_key("pip", "target-branch"))
+        assert any("pip must retain 'target-branch: main'" in v for v in violations), violations
+
+
+def _sentences_containing(section: str, needles: tuple[str, ...]) -> list[str]:
+    """Return the sentences of ``section`` that contain any ``needle``."""
+    normalized = " ".join(section.split())
+    sentences = re.split(r"(?<=[.;:])\s+", normalized)
+    return [sentence for sentence in sentences if any(needle in sentence for needle in needles)]
+
 
 class TestDependencyGuidance:
     """Long-lived guidance states the pinning policy, cadence, and constraints."""
@@ -553,15 +610,33 @@ class TestDependencyGuidance:
         assert "mermaid-cli@12.2.0" in text
         assert "do not force" in lowered or "must not force" in lowered
 
-    def test_contributing_section_13_documents_uv_docs_regeneration_follow_up(self):
+    def test_contributing_section_13_requires_uv_docs_regeneration_in_the_same_pr(self):
         section = _contributing_section_13()
-        assert "make update-docs-reqs" in section, (
-            "section 13 must tell Dependabot uv PR authors to regenerate requirements-docs.txt"
+        related = _sentences_containing(section, ("make update-docs-reqs", "requirements-docs.txt"))
+        assert related, (
+            "section 13 must describe regenerating requirements-docs.txt after a uv bump"
         )
-        assert "requirements-docs.txt" in section
-        assert "After merging a uv PR" not in section, (
-            "section 13 must require the regenerated requirements-docs.txt in the same PR, "
-            "not only after merge"
+
+        same_pr = [sentence for sentence in related if any(m in sentence for m in _SAME_PR_MARKERS)]
+        assert same_pr, (
+            "section 13 must require the regenerated requirements-docs.txt to be committed in "
+            "the same PR as the uv update; found: " + " ".join(related)
+        )
+
+        followups = [
+            sentence
+            for sentence in related
+            if any(m in sentence.lower() for m in _POST_MERGE_MARKERS)
+        ]
+        assert followups, (
+            "section 13 must say what to do when the regenerated file is missing after merge; "
+            "found: " + " ".join(related)
+        )
+        assert all(
+            any(m in sentence.lower() for m in _MERGE_CONDITION_MARKERS) for sentence in followups
+        ), (
+            "every post-merge mention of the regeneration must be explicitly conditional on a "
+            "merged PR and described as a follow-up; found: " + " ".join(followups)
         )
 
     def test_contributing_section_13_documents_the_action_allowlist_gate(self):
