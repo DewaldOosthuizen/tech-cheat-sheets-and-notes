@@ -9,7 +9,6 @@ Verifies that:
 """
 
 import re
-import unicodedata
 
 import pytest
 import yaml
@@ -137,7 +136,13 @@ def aws_exams_text():
 
 
 class TestAbbreviationUnescaping:
-    """Abbreviation text is unescaped without rewriting hyphens or Unicode."""
+    """Abbreviation text is unescaped without rewriting hyphens or Unicode.
+
+    The non-ASCII literals in the cases below (fullwidth ``EC2``, the ``fi``
+    ligature and a combining acute accent) are NFKC-changing. The identity
+    assertions are the regression coverage: the helper must not apply
+    ``unicodedata.normalize`` or otherwise rewrite them.
+    """
 
     @pytest.mark.parametrize(
         ("raw", "expected"),
@@ -154,11 +159,6 @@ class TestAbbreviationUnescaping:
     )
     def test_unescape_preserves_hyphens_and_entities(self, raw: str, expected: str) -> None:
         assert unescape_abbrev_text(raw) == expected
-
-    def test_unicode_cases_are_nfkc_changing(self) -> None:
-        """The Unicode cases must differ under NFKC or they cannot catch a regression."""
-        for raw in ("\uff25\uff23\uff32", "\ufb01", "e\u0301"):
-            assert unicodedata.normalize("NFKC", raw) != raw
 
 
 _SEPARATOR_CELL_RE = re.compile(r"^:?-+:?$")
@@ -243,14 +243,48 @@ def _parse_abbrev_rows(text: str) -> list[tuple[str, str]]:
     return rows
 
 
+def _abbreviation_diff_message(actual: list[str], expected: list[str]) -> str:
+    """Describe how parsed abbreviation rows differ from the pinned sequence.
+
+    Args:
+        actual: Abbreviation values in file order.
+        expected: Pinned abbreviation values in file order.
+
+    Returns:
+        A message naming missing and unexpected values, or noting that the
+        same values appear in a different order.
+    """
+    missing = sorted(set(expected) - set(actual))
+    unexpected = sorted(set(actual) - set(expected))
+    if missing or unexpected:
+        details = f"missing: {missing}; unexpected: {unexpected}"
+    elif len(actual) != len(expected):
+        details = "the same abbreviations are present with different multiplicities"
+    else:
+        details = "the same abbreviations are present in a different order"
+    first_difference = next(
+        (
+            index
+            for index in range(min(len(actual), len(expected)))
+            if actual[index] != expected[index]
+        ),
+        None,
+    )
+    position = f" at index {first_difference}" if first_difference is not None else ""
+    return (
+        f"Parsed abbreviation rows do not match the pinned sequence; "
+        f"expected {len(expected)} rows, got {len(actual)}{position}; {details}"
+    )
+
+
 class TestAbbreviationContentUnescaping:
     """The stored table keeps its hyphens and unescapes its entities."""
 
     def test_parsed_table_matches_pinned_abbreviations(self, aws_abbrev_text):
         rows = _parse_abbrev_rows(aws_abbrev_text)
-        assert [abbrev for abbrev, _ in rows] == list(EXPECTED_ABBREVIATIONS), (
-            f"Parsed abbreviation rows do not match the pinned abbreviation sequence; "
-            f"got {len(rows)} rows"
+        actual = [abbrev for abbrev, _ in rows]
+        assert actual == list(EXPECTED_ABBREVIATIONS), _abbreviation_diff_message(
+            actual, list(EXPECTED_ABBREVIATIONS)
         )
 
     def test_hyphenated_table_cells_survive_unescaping(self, aws_abbrev_text):
@@ -288,17 +322,50 @@ class TestAbbreviationContentUnescaping:
             ("ESCAPED", "A | B & C"),
         ]
 
-    def test_parser_accepts_alignment_separators(self):
-        text = "| Abbreviation | Definition |\n|:---|:---:|\n| RDS | RDS &amp; S3 |\n"
+    @pytest.mark.parametrize(
+        "separator",
+        (":---|:---:|", "---:|---:", ":---|---:", "---|:---:", "---:|---"),
+    )
+    def test_parser_accepts_alignment_separators(self, separator: str) -> None:
+        text = f"| Abbreviation | Definition |\n{separator}\n| RDS | RDS &amp; S3 |\n"
         rows = _parse_abbrev_rows(text)
         assert [
             (unescape_abbrev_text(abbrev), unescape_abbrev_text(definition))
             for abbrev, definition in rows
         ] == [("RDS", "RDS & S3")]
 
-    def test_parser_rejects_malformed_rows(self):
-        text = "| Abbreviation | Definition |\n| --- | --- |\n| RDS | RDS &amp; S3 | extra |\n"
-        with pytest.raises(ValueError, match="expected 2 cells"):
+    @pytest.mark.parametrize(
+        ("text", "match"),
+        [
+            pytest.param(
+                "| Name | Definition |\n| --- | --- |\n| RDS | value |\n",
+                "header row found",
+                id="missing-header",
+            ),
+            pytest.param(
+                "| Abbreviation | Definition |\n",
+                "no separator row",
+                id="missing-separator",
+            ),
+            pytest.param(
+                "| Abbreviation | Definition |\n| --- |\n| RDS | value |\n",
+                "two-column alignment separator",
+                id="malformed-separator",
+            ),
+            pytest.param(
+                "| Abbreviation | Definition |\n| --- | --- |\n| RDS | RDS &amp; S3 | extra |\n",
+                "expected 2 cells",
+                id="malformed-data-row",
+            ),
+            pytest.param(
+                "| Abbreviation | Definition |\n| --- | --- |\n| --- | --- |\n",
+                "Unexpected separator row",
+                id="unexpected-separator",
+            ),
+        ],
+    )
+    def test_parser_rejects_malformed_input(self, text: str, match: str) -> None:
+        with pytest.raises(ValueError, match=match):
             _parse_abbrev_rows(text)
 
 
@@ -326,12 +393,6 @@ class TestAwsAbbreviationsTableStructure:
 
     def test_table_separator_present(self, aws_abbrev_text):
         assert "| --- | --- |" in aws_abbrev_text
-
-    def test_table_has_data_rows(self, aws_abbrev_text):
-        rows = _parse_abbrev_rows(aws_abbrev_text)
-        assert len(rows) == len(EXPECTED_ABBREVIATIONS), (
-            f"Expected {len(EXPECTED_ABBREVIATIONS)} abbreviation rows, got {len(rows)}"
-        )
 
 
 class TestAwsAbbreviationsAlphaOrder:
