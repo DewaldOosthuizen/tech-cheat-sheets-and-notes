@@ -1,9 +1,10 @@
 """Tests for the GitHub Actions and Dependabot dependency maintenance policy.
 
 Covers:
-  - every third-party ``uses:`` reference in both workflows is pinned to a
+  - every third-party ``uses:`` reference in every workflow is pinned to a
     40-character commit SHA with a readable ``# vX.Y.Z`` version comment
-  - ``actions/setup-python`` is on v7.1.0 or newer in both workflows
+  - ``actions/setup-python`` is on v7.1.0 or newer in every workflow that
+    uses it
   - every action used by the workflows is in the reviewed allowlist
   - Dependabot has weekly, independently grouped entries for GitHub Actions,
     npm, and uv. There is deliberately no pip entry: its ecosystem would also
@@ -24,8 +25,7 @@ import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PR_GATE = REPO_ROOT / ".github" / "workflows" / "pr-gate.yml"
-RELEASE = REPO_ROOT / ".github" / "workflows" / "release.yml"
+WORKFLOW_DIR = REPO_ROOT / ".github" / "workflows"
 DEPENDABOT = REPO_ROOT / ".github" / "dependabot.yml"
 COPILOT_INSTRUCTIONS = REPO_ROOT / ".github" / "copilot-instructions.md"
 CONTRIBUTING = REPO_ROOT / "CONTRIBUTING.md"
@@ -45,8 +45,17 @@ ALLOWED_ACTIONS = frozenset(
         "DavidAnson/markdownlint-cli2-action",
     }
 )
-WORKFLOWS = (PR_GATE, RELEASE)
-LOCAL_ACTION_PREFIXES = ("./", "docker://")
+# Derived from the workflow directory so a newly added workflow is covered by
+# the pinning and allowlist tests instead of escaping them. The coverage test
+# in TestWorkflowActionPinning asserts this list still matches the directory.
+WORKFLOWS = tuple(sorted(path for path in WORKFLOW_DIR.glob("*.y*ml") if path.is_file()))
+
+# Local actions (``./...``) and Docker images (``docker://...``) are not GitHub
+# action repositories. ``./`` actions are internal and unpinned by policy; a
+# Docker image must be digest-pinned, because a tag is mutable.
+LOCAL_ACTION_PREFIXES = ("./",)
+DOCKER_IMAGE_PREFIX = "docker://"
+DOCKER_IMAGE_DIGEST_PATTERN = re.compile(r"docker://[^@\s]+@sha256:[0-9a-f]{64}")
 
 REQUIRED_ECOSYSTEMS = ("github-actions", "npm", "uv")
 REQUIRED_DIRECTORY = "/"
@@ -167,12 +176,32 @@ def _action_name(value: str) -> str:
     return value.split("@", 1)[0]
 
 
+# Only workflows that actually use actions/setup-python are subject to the
+# version floor; a workflow without it should not fail a setup-python check.
+SETUP_PYTHON_WORKFLOWS = tuple(
+    path
+    for path in WORKFLOWS
+    if any(
+        _action_name(entry.value) == "actions/setup-python"
+        for entry in _uses_entries(path.read_text(encoding="utf-8"), path.name)
+    )
+)
+
+
 def _action_violations(text: str, source: str) -> list[str]:
     """Return every pinning-policy violation in ``text``; empty when compliant."""
     violations: list[str] = []
     for entry in _uses_entries(text, source):
         value = entry.value
         if value.startswith(LOCAL_ACTION_PREFIXES):
+            continue
+        if value.startswith(DOCKER_IMAGE_PREFIX):
+            if DOCKER_IMAGE_DIGEST_PATTERN.fullmatch(value) is None:
+                image = value[len(DOCKER_IMAGE_PREFIX) :]
+                violations.append(
+                    f"{source}:{entry.line} docker://{image} must be pinned by digest "
+                    f"(@sha256:...), got a mutable tag"
+                )
             continue
         action, separator, ref = value.partition("@")
         if not separator:
@@ -195,7 +224,9 @@ def _used_actions(text: str, source: str) -> set[str]:
     actions: set[str] = set()
     for entry in _uses_entries(text, source):
         value = entry.value
-        if value.startswith(LOCAL_ACTION_PREFIXES):
+        if value.startswith(LOCAL_ACTION_PREFIXES) or value.startswith(DOCKER_IMAGE_PREFIX):
+            # Docker images are covered by _action_violations (digest pinning)
+            # and are not GitHub actions, so they stay out of the allowlist.
             continue
         action, separator, _ = value.partition("@")
         if separator:
@@ -404,7 +435,7 @@ def _contributing_section_13() -> str:
 
 
 class TestWorkflowActionPinning:
-    """Both workflows pin every third-party action to a full SHA."""
+    """Every workflow pins every third-party action to a full SHA."""
 
     @pytest.mark.parametrize("workflow", WORKFLOWS, ids=lambda path: path.name)
     def test_every_action_is_pinned_to_a_full_sha_with_version_comment(self, workflow: Path):
@@ -428,7 +459,21 @@ class TestWorkflowActionPinning:
         stale = sorted(ALLOWED_ACTIONS - used)
         assert not stale, f"ALLOWED_ACTIONS contains actions no workflow uses: {stale}"
 
-    @pytest.mark.parametrize("workflow", WORKFLOWS, ids=lambda path: path.name)
+    def test_pinning_gate_covers_every_workflow_file(self):
+        """Adding a workflow must not silently bypass the pinning policy."""
+        discovered = {
+            path.name
+            for path in WORKFLOW_DIR.iterdir()
+            if path.is_file() and path.suffix in {".yml", ".yaml"}
+        }
+        gated = {path.name for path in WORKFLOWS}
+        assert gated == discovered, (
+            f"WORKFLOWS must cover every file in {WORKFLOW_DIR}: "
+            f"missing {sorted(discovered - gated)}, extra {sorted(gated - discovered)}"
+        )
+        assert gated, f"no workflow files discovered in {WORKFLOW_DIR}"
+
+    @pytest.mark.parametrize("workflow", SETUP_PYTHON_WORKFLOWS, ids=lambda path: path.name)
     def test_setup_python_is_pinned_to_v7_1_0_or_newer(self, workflow: Path):
         text = workflow.read_text(encoding="utf-8")
         refs = [
@@ -522,19 +567,36 @@ class TestPolicyRejectsInvalidInput:
             "      - uses: actions/checkout@v4",
             "      - uses: actions/checkout@main  # v7.0.1",
             "      - uses: actions/checkout",
+            "      - uses: docker://alpine:3.19",
         )
         violations = _action_violations(text, "negative.yml")
         reported_lines = {int(violation.split(":")[1].split()[0]) for violation in violations}
-        assert reported_lines == {7, 8, 9}, violations
+        assert reported_lines == {7, 8, 9, 10}, violations
 
-    def test_local_and_docker_actions_are_exempt(self):
+    def test_local_action_is_exempt(self):
         text = _workflow_with_steps(
             "      - name: Checkout\n",
             "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1\n",
             "      - uses: ./.github/actions/local\n",
-            "      - uses: docker://alpine:3.19\n",
         )
         assert _action_violations(text, "negative.yml") == []
+
+    def test_docker_action_with_a_mutable_tag_is_reported(self):
+        text = _workflow_with_steps("      - uses: docker://alpine:3.19\n")
+        violations = _action_violations(text, "negative.yml")
+        assert len(violations) == 1, violations
+        assert "docker://alpine:3.19" in violations[0]
+        assert "sha256" in violations[0]
+
+    def test_digest_pinned_docker_action_is_compliant(self):
+        text = _workflow_with_steps(f"      - uses: docker://alpine@sha256:{'a' * 64}\n")
+        assert _action_violations(text, "negative.yml") == []
+
+    def test_docker_action_with_a_partial_digest_is_reported(self):
+        text = _workflow_with_steps(f"      - uses: docker://alpine@sha256:{'a' * 63}\n")
+        violations = _action_violations(text, "negative.yml")
+        assert len(violations) == 1, violations
+        assert "sha256" in violations[0]
 
     def test_with_input_named_uses_is_not_an_action_reference(self):
         text = _workflow_with_steps(
