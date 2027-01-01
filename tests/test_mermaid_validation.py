@@ -3164,15 +3164,42 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
                 found.append(current.target.id)
             stack.extend(ast.iter_child_nodes(current))
 
+    # Dict iteration methods mapped to the element sequences they yield.
+    # A ``for`` target over a plain dict binds keys only, so the values of a
+    # dict literal must not be treated as bound elements.
+    dict_iteration_sequences: dict[str, tuple[bool, bool]] = {
+        "items": (True, True),
+        "keys": (True, False),
+        "values": (False, True),
+    }
+
     def iterable_binds_mutable(value: ast.expr) -> bool:
         """Whether a ``for`` target bound by *value* may be mutable."""
         if isinstance(value, ast.Call):
+            func = value.func
+            if isinstance(func, ast.Attribute) and func.attr in dict_iteration_sequences:
+                # ``d.items()``/``d.keys()``/``d.values()`` yield the
+                # corresponding dict sequences.  A receiver that is not a
+                # literal cannot be inspected here, so the runtime backstop
+                # covers it instead of guessing.
+                if value.args or value.keywords:
+                    return False
+                receiver = func.value
+                if not isinstance(receiver, ast.Dict):
+                    return False
+                keys, values = dict_iteration_sequences[func.attr]
+                key_mutable = any(
+                    shared_value(element) for element in receiver.keys if element is not None
+                )
+                value_mutable = any(shared_value(element) for element in receiver.values)
+                return (keys and key_mutable) or (values and value_mutable)
             return shared_value(value)
         if isinstance(value, (ast.Tuple, ast.List, ast.Set)):
             return any(shared_value(element) for element in value.elts)
         if isinstance(value, ast.Dict):
-            elements = (*value.keys, *value.values)
-            return any(shared_value(element) for element in elements if element is not None)
+            # Iterating a dict yields its keys only, so a mutable value does
+            # not make the bound key mutable.
+            return any(shared_value(element) for element in value.keys if element is not None)
         return False
 
     def check_scope(body: list[ast.stmt]) -> None:
@@ -3377,10 +3404,17 @@ class TestProbeClass:
             "module-level names are read-only constants"
         )
 
-        # Negative self-checks: the guard must fire on each deliberately
-        # mutated copy, otherwise the assertion above could pass without
-        # checking.  Each case is appended to a fresh copy of the source so
-        # the checks stay independent.
+        # Negative self-checks run against a small stub rather than a copy of the
+        # whole module: re-parsing and re-walking ~3,700 lines for each of
+        # dozens of cases dominates this test.  The full-source assertion
+        # above still pins the real file; the stub only proves the guard
+        # classifies each construct on its own.  Each case is independent of
+        # the others.
+        stub = "import pytest\n\n_STUB_SCALAR = 1\n"
+
+        def offenders_for(extra: str) -> list[str]:
+            return _mutable_scope_assignments(ast.parse(stub + extra))
+
         cases = {
             "list literal": ("\n_SENTINEL_LIST = []\n", "_SENTINEL_LIST"),
             "dict literal": ("\nclass _SentinelMutable:\n    TABLE = {}\n", "TABLE"),
@@ -3448,9 +3482,27 @@ class TestProbeClass:
                 "\ntry:\n    TRYSTAR_MUTABLE = []\nexcept* ValueError:\n    pass\n",
                 "TRYSTAR_MUTABLE",
             ),
+            # Dict iteration: iterating a dict yields keys only, while
+            # .items()/.keys()/.values() map to the sequences they yield.
+            "direct dict iteration binds a mutable key": (
+                "\nfor SENTINEL_DICT_KEY in {(lambda acc=[]: acc,): []}:\n    pass\n",
+                "SENTINEL_DICT_KEY",
+            ),
+            "dict items() binds keys and values": (
+                "\nfor SENTINEL_ITEM in {'k': []}.items():\n    pass\n",
+                "SENTINEL_ITEM",
+            ),
+            "dict keys() binds keys only": (
+                "\nfor SENTINEL_DICT_KEY in {(lambda acc=[]: acc,): 1}.keys():\n    pass\n",
+                "SENTINEL_DICT_KEY",
+            ),
+            "dict values() binds values only": (
+                "\nfor SENTINEL_DICT_VALUE in {'k': []}.values():\n    pass\n",
+                "SENTINEL_DICT_VALUE",
+            ),
         }
         for label, (suffix, expected) in cases.items():
-            offenders = _mutable_scope_assignments(ast.parse(source + suffix))
+            offenders = offenders_for(suffix)
             assert expected in offenders, f"guard did not flag {label} ({expected!r})"
 
         # The guard must not over-flag values that cannot be mutable, or
@@ -3510,9 +3562,27 @@ class TestProbeClass:
                 "\ndef _make():\n    class _Local:\n        LOCAL_TABLE = {}\n    return _Local\n",
                 "LOCAL_TABLE",
             ),
+            # Dict iteration: only the yielded sequence counts, and a
+            # receiver that is not a literal is left to the runtime check.
+            "direct dict iteration does not bind values": (
+                "\nfor SENTINEL_DICT_KEY in {'k': []}:\n    pass\n",
+                "SENTINEL_DICT_KEY",
+            ),
+            "dict items() with immutable elements": (
+                "\nfor SENTINEL_ITEM in {'k': 1}.items():\n    pass\n",
+                "SENTINEL_ITEM",
+            ),
+            "dict keys() does not bind values": (
+                "\nfor SENTINEL_DICT_KEY in {'k': []}.keys():\n    pass\n",
+                "SENTINEL_DICT_KEY",
+            ),
+            "non-literal dict receiver is left to the runtime check": (
+                "\nfor SENTINEL_ITEM in make_dict().items():\n    pass\n",
+                "SENTINEL_ITEM",
+            ),
         }
         for label, (suffix, name) in immutable_cases.items():
-            offenders = _mutable_scope_assignments(ast.parse(source + suffix))
+            offenders = offenders_for(suffix)
             assert name not in offenders, f"guard over-flagged {label} ({name!r})"
 
     def test_no_mutable_runtime_module_or_class_state(self):
@@ -3525,7 +3595,10 @@ class TestProbeClass:
         inspects every function/lambda reachable from the module and class
         namespaces, including keyword-only defaults, because a default is
         evaluated once when the callable is created and is therefore shared
-        state even though the callable is not a container.
+        state even though the callable is not a container.  Module-level
+        object instances are inspected through their attributes too: the
+        instance itself is not a container, but the state it holds is shared
+        with every test that sees it.
         """
         offenders: list[str] = []
 
@@ -3538,6 +3611,22 @@ class TestProbeClass:
             return isinstance(
                 value,
                 (MutableMapping, MutableSequence, MutableSet, bytearray),
+            )
+
+        def is_module_level_instance(value: object) -> bool:
+            """True for instances of classes defined in this test module.
+
+            Only user-defined classes are inspected: their ``__dict__`` is
+            small and deliberate, unlike third-party objects that may grow
+            caches or lazily loaded state.  Modules, functions, classes and
+            containers are excluded because the walk and the defaults scan
+            already cover them.
+            """
+            return (
+                not isinstance(value, (types.ModuleType, types.FunctionType, type))
+                and not is_mutable_runtime_value(value)
+                and type(value).__module__ == __name__
+                and hasattr(value, "__dict__")
             )
 
         def has_mutable_defaults(func: types.FunctionType) -> bool:
@@ -3593,8 +3682,12 @@ class TestProbeClass:
         def module_global_offenders(namespace: Mapping[str, object]) -> list[str]:
             """Report mutable bindings in *namespace*.
 
-            ``pytestmark`` is exempt: pytest injects it on modules and test
-            classes to carry marks, and it holds marks, not shared state.
+            Containers and callables are walked, and so are the attributes of
+            module-level object instances: an instance is not a container
+            itself, but the state it holds is shared with every test that
+            sees it.  ``pytestmark`` is exempt: pytest injects it on modules
+            and test classes to carry marks, and it holds marks, not shared
+            mutable state.
             """
             found: list[str] = []
             for name, value in namespace.items():
@@ -3605,6 +3698,14 @@ class TestProbeClass:
                 found.extend(
                     f"module global {name!r} {message}" for message in nested_state_offenders(value)
                 )
+                if is_module_level_instance(value):
+                    for attribute, attribute_value in vars(value).items():
+                        if attribute.startswith("__"):
+                            continue
+                        found.extend(
+                            f"module global {name!r}.{attribute} {message}"
+                            for message in nested_state_offenders(attribute_value)
+                        )
             return found
 
         def collect_user_functions(
@@ -3649,6 +3750,25 @@ class TestProbeClass:
             "frozenset": frozenset({1}),
         }.items():
             assert not is_mutable_runtime_value(immutable), f"runtime check over-flagged {label}"
+
+        # Self-check: module-level object instances are scanned for mutable
+        # state, not just containers and callables.  The holders are defined
+        # here so the test source carries no module-level instance (which the
+        # AST guard cannot classify).
+        class _MutableStateHolder:
+            def __init__(self) -> None:
+                self.state: list[int] = []
+
+        class _ImmutableStateHolder:
+            def __init__(self) -> None:
+                self.label = "fixed"
+
+        assert module_global_offenders({"_HOLDER": _MutableStateHolder()}) == [
+            "module global '_HOLDER'.state holds a mutable container"
+        ], "runtime scan missed mutable state on a module-level instance"
+        assert module_global_offenders({"_HOLD": _ImmutableStateHolder()}) == [], (
+            "runtime scan over-flagged an immutable instance attribute"
+        )
 
         # Self-checks: the defaults scan must see lambdas and keyword-only
         # defaults, not just positional function defaults.  The probes are

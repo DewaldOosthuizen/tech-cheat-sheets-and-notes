@@ -6,6 +6,7 @@ import ast
 import importlib
 import inspect
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 import conftest
@@ -95,12 +96,124 @@ def _local_import_lines(source: str, module: str) -> list[int]:
     return lines
 
 
+def _scope_bindings(tree: ast.AST) -> dict[int, dict[str, bool]]:
+    """Map scope ids to bound names and whether each refers to ``sys``.
+
+    A name bound by a parameter or an assignment shadows the ``sys`` module;
+    a name imported from ``sys`` (or an alias of it) still refers to it.
+    Nested function, lambda and class scopes are separate entries.
+    """
+    bindings: dict[int, dict[str, bool]] = {id(tree): {}}
+
+    def bind(scope_id: int, name: str, refers_to_sys: bool) -> None:
+        bindings.setdefault(scope_id, {})[name] = refers_to_sys
+
+    def dispatch(node: ast.AST, scope_id: int) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            bind(scope_id, node.name, False)
+            child_scope = id(node)
+            args = node.args
+            for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+                bind(child_scope, arg.arg, False)
+            if args.vararg is not None:
+                bind(child_scope, args.vararg.arg, False)
+            if args.kwarg is not None:
+                bind(child_scope, args.kwarg.arg, False)
+            # Defaults are evaluated in the enclosing scope.
+            for default in (*args.defaults, *args.kw_defaults):
+                if default is not None:
+                    walk([default], scope_id)
+            walk(node.body, child_scope)
+        elif isinstance(node, ast.Lambda):
+            child_scope = id(node)
+            args = node.args
+            for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+                bind(child_scope, arg.arg, False)
+            if args.vararg is not None:
+                bind(child_scope, args.vararg.arg, False)
+            if args.kwarg is not None:
+                bind(child_scope, args.kwarg.arg, False)
+            for default in (*args.defaults, *args.kw_defaults):
+                if default is not None:
+                    walk([default], scope_id)
+            walk([node.body], child_scope)
+        elif isinstance(node, ast.ClassDef):
+            bind(scope_id, node.name, False)
+            walk(node.body, id(node))
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bind(scope_id, node.id, False)
+        elif isinstance(node, ast.arg):
+            bind(scope_id, node.arg, False)
+        elif isinstance(node, ast.alias):
+            name = node.asname or node.name.split(".")[0]
+            bind(scope_id, name, node.name == "sys" or node.name == "path")
+        elif isinstance(node, ast.ExceptHandler) and node.name is not None:
+            bind(scope_id, node.name, False)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            for name in node.names:
+                bind(scope_id, name, name in {"sys", "path"})
+        elif isinstance(node, ast.comprehension):
+            # Comprehension targets bind in their own scope.
+            walk([node.iter], scope_id)
+            for condition in node.ifs:
+                walk([condition], scope_id)
+        else:
+            for child in ast.iter_child_nodes(node):
+                dispatch(child, scope_id)
+
+    def walk(body: Sequence[ast.AST], scope_id: int) -> None:
+        for statement in body:
+            dispatch(statement, scope_id)
+
+    walk(list(tree.body), id(tree))
+    return bindings
+
+
+def _shadowed_name_ids(
+    tree: ast.AST,
+    bindings: dict[int, dict[str, bool]],
+) -> set[int]:
+    """Ids of name nodes that resolve to a local binding, not the ``sys`` module."""
+
+    parents: dict[int, ast.AST] = {
+        id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
+    }
+
+    def enclosing_scopes(node: ast.AST) -> list[int]:
+        scopes: list[int] = []
+        current = parents.get(id(node))
+        while current is not None:
+            if isinstance(
+                current,
+                (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
+            ):
+                scopes.append(id(current))
+            current = parents.get(id(current))
+        return scopes
+
+    shadowed: set[int] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Name):
+            continue
+        for scope_id in enclosing_scopes(node):
+            local = bindings.get(scope_id, {})
+            if node.id in local:
+                if not local[node.id]:
+                    shadowed.add(id(node))
+                break
+    return shadowed
+
+
 def _sys_path_mutations(source: str) -> list[int]:
     """Line numbers of writes to ``sys.path`` (calls, assignments, deletions).
 
     Recognises ``sys.path`` reached through an alias (``import sys as s`` or
-    ``from sys import path``), slice assignment, deletion and augmented
-    assignment, not just ``insert``/``append``/``remove`` calls.
+    ``from sys import path``), annotated assignments, slice assignment,
+    deletion and augmented assignment, not just
+    ``insert``/``append``/``remove`` calls.  A name bound as a parameter,
+    local or class attribute shadows the module, so
+    ``def f(sys): sys.path.append(...)`` is not a write to the real
+    ``sys.path``.
     """
     tree = ast.parse(source)
     lines: list[int] = []
@@ -118,7 +231,12 @@ def _sys_path_mutations(source: str) -> list[int]:
                 if alias.name == "path":
                     path_aliases.add(alias.asname or "path")
 
+    bindings = _scope_bindings(tree)
+    shadowed_names = _shadowed_name_ids(tree, bindings)
+
     def is_sys_name(node: ast.Name) -> bool:
+        if id(node) in shadowed_names:
+            return False
         return sys_aliases.get(node.id, node.id) == "sys"
 
     def resolves_to_sys_path(node: ast.expr) -> bool:
@@ -144,6 +262,10 @@ def _sys_path_mutations(source: str) -> list[int]:
                 lines.append(node.lineno)
         elif isinstance(node, ast.Assign):
             if any(resolves_to_sys_path(target) for target in node.targets):
+                lines.append(node.lineno)
+        elif isinstance(node, ast.AnnAssign):
+            # ``sys.path: list = []`` rebinds the attribute like an Assign.
+            if node.value is not None and resolves_to_sys_path(node.target):
                 lines.append(node.lineno)
         elif isinstance(node, ast.AugAssign):
             if resolves_to_sys_path(node.target):
@@ -274,6 +396,58 @@ class TestMermaidValidationBootstrapOwnership:
         # Lines 7-12: method calls, slice assignment, deletion, rebinding and
         # augmented assignment, reached through aliases.
         assert sorted(_sys_path_mutations(source)) == [7, 8, 9, 10, 11, 12]
+
+    @pytest.mark.parametrize(
+        "label, source, expected",
+        [
+            ("annotated rebinding", "import sys\nsys.path: list = []\n", [2]),
+            (
+                "annotated assignment in a function",
+                "import sys\n\ndef f():\n    sys.path: list = []\n",
+                [4],
+            ),
+            ("annotated slice assignment", "import sys\nsys.path[0:0] = ['scripts']\n", [2]),
+            (
+                "local parameter named sys",
+                "import sys\n\ndef f(sys):\n    sys.path.append('x')\n",
+                [],
+            ),
+            (
+                "local variable named sys",
+                "import sys\n\ndef f():\n    sys = []\n    sys.path.append('x')\n",
+                [],
+            ),
+            (
+                "closure over an enclosing local named sys",
+                "import sys\n\ndef outer():\n    sys = []\n\n"
+                "    def inner():\n        sys.path.append('x')\n    inner()\n",
+                [],
+            ),
+            (
+                "class-body binding named sys",
+                "import sys\n\nclass C:\n    sys = []\n    sys.path.append('x')\n",
+                [],
+            ),
+            (
+                "alias parameter shadows the module",
+                "import sys as system\n\ndef f(system):\n    system.path.append('x')\n",
+                [],
+            ),
+            (
+                "function-local import from sys still refers to sys.path",
+                "import sys\n\ndef f():\n    from sys import path\n    path.append('x')\n",
+                [5],
+            ),
+        ],
+    )
+    def test_sys_path_guard_scope_aware_resolution(self, label, source, expected):
+        """Annotated writes are reported and shadowed names are not.
+
+        The guard must see ``sys.path: list = []`` (an annotated rebinding
+        the older scanner missed) and must not flag a ``sys.path`` write that
+        goes through a local named ``sys`` or an alias of it, in any scope.
+        """
+        assert sorted(_sys_path_mutations(source)) == sorted(expected), label
 
     def test_sys_path_guard_ignores_unrelated_path_objects(self):
         source = "path = []\npath.append('x')\n"
