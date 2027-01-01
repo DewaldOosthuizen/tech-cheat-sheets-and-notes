@@ -1062,8 +1062,15 @@ class TestPRGateDocsBuild:
     def test_docs_build_runs_strict_mkdocs_build(self):
         content = self.PR_GATE_YML.read_text()
         job_block = self._job_block(content, "docs-build")
-        assert "mkdocs build --strict" in job_block, (
-            "docs-build job must run `mkdocs build --strict`"
+        assert "make docs-build" in job_block, "docs-build job must build through the Makefile"
+        # The strict build itself lives in the Makefile recipe, which the job
+        # now uses exclusively; the job must not invoke a standalone mkdocs.
+        makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+        assert "mkdocs build --strict" in makefile, (
+            "The Makefile docs-build recipe must run a strict MkDocs build"
+        )
+        assert "mkdocs build --strict" not in job_block, (
+            "The docs job must not invoke a standalone mkdocs build"
         )
 
     def test_pr_gate_summary_requires_docs_build_success(self):

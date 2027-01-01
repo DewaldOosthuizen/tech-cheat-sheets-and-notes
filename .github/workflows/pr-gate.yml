@@ -247,10 +247,59 @@ jobs:
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - name: Install docs dependencies
-        run: pip install -r requirements-docs.txt
+      - name: Set up docs environment (locked dependencies)
+        # One toolchain for every docs step: .venv-docs installs the locked
+        # requirements-docs.txt, so the build and the SITE_URL checks never mix
+        # the system/dev MkDocs with the locked release build.
+        run: make docs-venv
+
       - name: Build MkDocs site (strict)
-        run: mkdocs build --strict
+        run: make docs-build
+
+      - name: Assert default production site URL
+        run: |
+          test -f site/sitemap.xml
+          grep -Fq "<loc>https://tech-cheat-sheets-and-notes.vercel.app/</loc>" site/sitemap.xml
+          grep -Fq '<link rel="canonical" href="https://tech-cheat-sheets-and-notes.vercel.app/">' site/index.html
+
+      - name: Assert preview site URL override
+        run: |
+          make docs-build SITE_URL=https://preview.example.com/team/
+          grep -Fq "<loc>https://preview.example.com/team/</loc>" site/sitemap.xml
+          grep -Fq '<link rel="canonical" href="https://preview.example.com/team/">' site/index.html
+          if grep -Fq "tech-cheat-sheets-and-notes.vercel.app" site/sitemap.xml site/index.html; then
+            echo "::error::Production URL leaked into preview build"
+            exit 1
+          fi
+
+      - name: Reject invalid SITE_URL before build
+        run: |
+          rm -rf site
+          set +e
+          make docs-build SITE_URL=ftp://example.com > /tmp/invalid-site-url.log 2>&1
+          status=$?
+          set -e
+          if [ "$status" -ne 2 ]; then
+            echo "::error::Expected SITE_URL=ftp://example.com to exit 2, got $status"
+            cat /tmp/invalid-site-url.log
+            exit 1
+          fi
+          if grep -q 'Building documentation' /tmp/invalid-site-url.log; then
+            echo "::error::MkDocs started despite an invalid SITE_URL"
+            exit 1
+          fi
+          grep -q 'SITE_URL must start with http:// or https://' /tmp/invalid-site-url.log
+          if [ -f site/sitemap.xml ]; then
+            echo "::error::Invalid SITE_URL produced a build artifact"
+            exit 1
+          fi
+
+      - name: Assert empty SITE_URL falls back to production
+        run: |
+          make docs-build SITE_URL=
+          test -f site/sitemap.xml
+          grep -Fq "<loc>https://tech-cheat-sheets-and-notes.vercel.app/</loc>" site/sitemap.xml
+          grep -Fq '<link rel="canonical" href="https://tech-cheat-sheets-and-notes.vercel.app/">' site/index.html
 
   # 9. Summary job — ensures all required checks pass before merge
   # if: always() guarantees this runs even if a previous job failed, so

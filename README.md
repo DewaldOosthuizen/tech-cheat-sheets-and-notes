@@ -93,6 +93,50 @@ GitHub also renders Mermaid natively in Markdown files. VS Code users can
 install `Markdown Preview Mermaid Support` to render diagrams in the editor
 preview.
 
+## Site URL Configuration
+
+MkDocs derives canonical links and sitemap `<loc>` entries from `site_url`.
+`mkdocs.yml` defaults to the production origin:
+
+```
+https://tech-cheat-sheets-and-notes.vercel.app/
+```
+
+Override it for previews or custom domains with `SITE_URL`:
+
+```bash
+make docs-build SITE_URL="https://preview.example.com/team/"
+```
+
+A non-empty value must be an absolute `http://` or `https://` URL with a host
+and, if present, a port in the range 0-65535. A URL without a port such as
+`https://example.com` is valid, and so is one with a port such as
+`https://example.com:8443/`. It must not contain whitespace or control
+characters, a backslash, a query string, a fragment, userinfo (credentials
+such as `https://user:pass@example.com/`), or an ampersand, a double quote,
+`<` or `>` (HTML-significant characters MkDocs emits unescaped in the
+canonical attribute): each of those makes MkDocs emit a canonical or sitemap
+entry whose origin differs from the value you typed, publishes credentials
+into a public artifact, or produces malformed HTML. An empty value
+(`make docs-build SITE_URL=`) is treated as unset and builds the default
+production site. Any other invalid value — for example `ftp://example.com` or
+`https://` — exits with status 2 before MkDocs starts. The full rule lives in
+`scripts/validate-site-url.sh`, which `make docs-build` and both release
+workflow jobs call; read that script rather than relying on this summary.
+Always build through `make docs-build`; a direct `mkdocs build` with an empty
+`SITE_URL` in the environment is not guarded.
+
+CI builds the default and a preview override in the PR Gate `docs-build` job and
+asserts the generated `sitemap.xml` and the canonical link in the built
+`index.html`. The same job runs the real Makefile target with `SITE_URL=` and an
+invalid prefix to verify the fallback and the exit-2 guard.
+
+Release builds pass `vars.SITE_URL` to both the validation build and the deploy
+job's `vercel build --prod`; the deploy job is the build that ships. If
+`vars.SITE_URL` is not set, set `SITE_URL` in the Vercel project's production
+environment variables as the fallback. `vercel.json` intentionally has no
+duplicate default so there is one source of truth.
+
 ## Running CI Locally
 
 ```bash
