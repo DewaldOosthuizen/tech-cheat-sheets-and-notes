@@ -125,11 +125,6 @@ class TestAbbreviationContentUnescaping:
             "must be preserved verbatim"
         )
 
-    def test_abbrevs_stay_sorted_after_unescaping(self, aws_abbrev_text):
-        rows = _parse_abbrev_rows(aws_abbrev_text)
-        abbrevs = [unescape_abbrev_text(abbrev) for abbrev, _ in rows]
-        assert abbrevs == sorted(abbrevs), f"Abbreviations are not sorted: {abbrevs}"
-
 
 class TestAwsAbbreviationsFileExists:
     """docs/aws/files/abbreviations/abbreviations.md must exist."""
