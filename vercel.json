@@ -1,6 +1,6 @@
 {
   "framework": null,
-  "buildCommand": "python -m pip install -r requirements-docs.txt && mkdocs build --strict",
+  "buildCommand": "python -m pip install -r requirements-docs.txt && if [ -n \"${SITE_URL:-}\" ]; then RESOLVED=\"$(scripts/validate-site-url.sh \"$SITE_URL\")\" || exit 2; SITE_URL=\"$RESOLVED\" mkdocs build --strict; else unset SITE_URL; mkdocs build --strict; fi",
   "outputDirectory": "site",
   "cleanUrls": true
 }

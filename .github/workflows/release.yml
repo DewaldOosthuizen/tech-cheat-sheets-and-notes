@@ -286,9 +286,21 @@ jobs:
         run: pip install -r requirements-docs.txt
 
       - name: Build MkDocs site (strict)
-        run: mkdocs build --strict
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          set -euo pipefail
+          SITE_URL="$(scripts/validate-site-url.sh "${SITE_URL:-}")"
+          if [ -n "$SITE_URL" ]; then
+            SITE_URL="$SITE_URL" mkdocs build --strict
+          else
+            unset SITE_URL
+            mkdocs build --strict
+          fi
 
-      - name: Upload site artifact
+      - name: Upload site artifact (audit only — not the deployment payload)
+        # The deploy job rebuilds with the same SITE_URL; no job downloads this
+        # artifact and it is not the deployment payload.
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: site
@@ -591,9 +603,57 @@ jobs:
         run: vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
 
       - name: Build Project Artifacts
-        # Uses `vercel.json` buildCommand:
-        #   python -m pip install -r requirements-docs.txt && mkdocs build --strict
-        run: vercel build --prod --token=${{ secrets.VERCEL_TOKEN }}
+        id: deploy-build
+        # This is the build that ships: `vercel build` runs the vercel.json
+        # buildCommand and produces the deployment payload. The build job's
+        # `site` artifact is audit-only and is not downloaded here.
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          set -euo pipefail
+          # Resolve the origin before building: vars.SITE_URL wins, then SITE_URL
+          # from the Vercel production environment pulled into
+          # .vercel/.env.production.local, then the mkdocs.yml default. The
+          # shared validator rejects a non-http(s) scheme with exit 2, so an
+          # invalid Vercel-env value fails before the deployment payload exists.
+          EXPECTED_ORIGIN="$(scripts/resolve-deploy-origin.sh "${SITE_URL:-}" .vercel/.env.production.local)"
+          echo "expected_origin=$EXPECTED_ORIGIN" >> "$GITHUB_OUTPUT"
+          echo "Deploying with SITE_URL=$EXPECTED_ORIGIN"
+          SITE_URL="$EXPECTED_ORIGIN" vercel build --prod --token="${{ secrets.VERCEL_TOKEN }}"
+
+      - name: Assert Vercel build uses configured site URL
+        id: assert_build_output
+        # Runs before `vercel deploy` so a wrong origin fails the release
+        # instead of shipping production canonicals to a custom domain.
+        env:
+          EXPECTED_ORIGIN: ${{ steps.deploy-build.outputs.expected_origin }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${EXPECTED_ORIGIN:-}" ]; then
+            echo "::error::Build step did not produce EXPECTED_ORIGIN"
+            exit 1
+          fi
+
+          if [ -f .vercel/output/static/sitemap.xml ]; then
+            SITEMAP=.vercel/output/static/sitemap.xml
+            INDEX=.vercel/output/static/index.html
+          elif [ -f site/sitemap.xml ]; then
+            # Fallback for a CLI layout that does not use the Build Output API:
+            # assert the site/ output from the same buildCommand instead.
+            SITEMAP=site/sitemap.xml
+            INDEX=site/index.html
+          else
+            echo "::error::Deploy build produced no sitemap/index to assert"
+            exit 1
+          fi
+
+          scripts/assert-build-output.sh \
+            --expected "$EXPECTED_ORIGIN" \
+            --sitemap "$SITEMAP" \
+            --index "$INDEX"
+
+          echo "expected_origin=$EXPECTED_ORIGIN" >> "$GITHUB_OUTPUT"
 
       - name: Deploy Project Artifacts to Vercel
         # --prebuilt tells Vercel to trust the local build output instead of
@@ -601,11 +661,14 @@ jobs:
         run: vercel deploy --prebuilt --prod --token=${{ secrets.VERCEL_TOKEN }}
 
       - name: Summary (deploy)
+        env:
+          EXPECTED_ORIGIN: ${{ steps.assert_build_output.outputs.expected_origin }}
         run: |
           TAG="${{ needs.version-tag-release.outputs.tag }}"
+          FRONTEND_URL="${EXPECTED_ORIGIN:?Build assertion did not produce an expected origin}"
           cat <<EOF >> "$GITHUB_STEP_SUMMARY"
           ## Deployed to Vercel Production
 
           - **Deployed:** \`${TAG}\`
-          - **Frontend URL:** https://tech-cheat-sheets-and-notes.vercel.app
+          - **Frontend URL:** ${FRONTEND_URL}
           EOF

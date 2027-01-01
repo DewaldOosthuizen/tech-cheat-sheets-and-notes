@@ -54,7 +54,7 @@ MMD_FILES_VALIDATE := $(shell $(PY) scripts/validate_mermaid.py --discover-mmd)
         python-audit \
         python-test python-test-311 python-test-312 python-test-313 python-test-314 python-test-all \
 		ensure-lychee link-check \
-        start docs-build \
+        start docs-build docs-venv \
         update-docs-reqs check-docs-deps \
         ci ci-full \
         clean
@@ -216,22 +216,85 @@ link-check: ensure-lychee ## Check documentation links using lychee
 # Diagrams are stored as standalone .mmd files in docs/diagrams/ and referenced
 # from the cheat-sheet Markdown files via PyMdown Snippets directives.
 # MkDocs+Material renders Mermaid in-browser; no pre-compilation is required.
+#
+# Docs builds use their own venv with the locked requirements-docs.txt so the
+# MkDocs version matches CI and Vercel. The [dev] extra used by `make venv` is
+# unpinned and serves tests/lint only, so a docs build never resolves a
+# different MkDocs than the release build.
 
-start: venv ## Serve the documentation site locally with hot reload
+# SITE_URL overrides the mkdocs.yml production origin for previews and custom
+# domains. `scripts/validate-site-url.sh` is the single implementation of the
+# rule: a non-empty value must be an absolute http(s) URL with a host and no
+# whitespace or control characters; an empty or unset value is removed from the
+# environment so MkDocs cannot produce an empty sitemap, and an invalid value
+# exits 2 before MkDocs starts. The valid branch passes the validated value as
+# a command-prefix assignment (not `export SITE_URL`) so it reaches only the
+# mkdocs process.
+#
+# SITE_URL_RAW captures the command-line value before make expands it in
+# recipes. $(value) returns the raw text without expanding $, so a value such
+# as "https://example.com/pricing$year" survives; exporting it as a normal
+# variable also avoids make mangling command-line variables, which would turn
+# $year into ear and execute $(shell ...) in the recipe. undefine/unexport
+# SITE_URL keeps make from re-expanding the command-line value (and running a
+# shell function embedded in it) in any other recipe, including prerequisites.
+DOCS_VENV     := .venv-docs
+DOCS_VENV_BIN := $(DOCS_VENV)/bin
+SITE_DIR      ?= site
+SITE_URL_RAW  := $(value SITE_URL)
+undefine SITE_URL
+unexport SITE_URL
+export SITE_URL_RAW
+
+# The install-complete sentinel is touched only after both pip installs succeed.
+# Keying docs-venv on $(DOCS_VENV_BIN)/activate would reintroduce the original
+# bug: `python -m venv` creates that file before pip runs, so a failed install
+# leaves a newer activate file and the next make skips the reinstall of a
+# partial venv.
+$(DOCS_VENV)/.installed: requirements-docs.txt
+	@echo "--- creating $(DOCS_VENV) (locked docs dependencies) ---"
+	$(PYTHON) -m venv $(DOCS_VENV)
+	"$(DOCS_VENV_BIN)/pip" install --upgrade pip --quiet
+	"$(DOCS_VENV_BIN)/pip" install -r requirements-docs.txt --quiet
+	@touch $@
+
+docs-venv: $(DOCS_VENV)/.installed ## Create the venv used for docs builds
+
+# Docs builds and `make start` use their own venv with the locked
+# requirements-docs.txt so the MkDocs version matches CI and Vercel. The [dev]
+# extra used by `make venv` is unpinned and serves tests/lint only, so a docs
+# build or preview server never resolves a different MkDocs than the release
+# build.
+start: docs-venv ## Serve the documentation site locally with hot reload
 	@echo "--- docs-serve (http://127.0.0.1:8000) ---"
-	$(VENV_BIN)/mkdocs serve --dev-addr 127.0.0.1:8000
+	@set -eu; \
+	  SITE_URL="$$(scripts/validate-site-url.sh "$$SITE_URL_RAW")"; \
+	  if [ -n "$$SITE_URL" ]; then \
+	    SITE_URL="$$SITE_URL" $(DOCS_VENV_BIN)/mkdocs serve --dev-addr 127.0.0.1:8000; \
+	  else \
+	    unset SITE_URL; \
+	    $(DOCS_VENV_BIN)/mkdocs serve --dev-addr 127.0.0.1:8000; \
+	  fi
 
-docs-build: venv ## Build the documentation site in strict mode
+docs-build: docs-venv ## Build the documentation site in strict mode
 	@echo "--- docs-build ---"
-	$(VENV_BIN)/mkdocs build --strict
+	@set -eu; \
+	  SITE_URL="$$(scripts/validate-site-url.sh "$$SITE_URL_RAW")"; \
+	  if [ -n "$$SITE_URL" ]; then \
+	    SITE_URL="$$SITE_URL" $(DOCS_VENV_BIN)/mkdocs build --strict --site-dir "$(SITE_DIR)"; \
+	  else \
+	    unset SITE_URL; \
+	    $(DOCS_VENV_BIN)/mkdocs build --strict --site-dir "$(SITE_DIR)"; \
+	  fi
 
 # ── Documentation dependency management ───────────────────────────────────────
 # requirements-docs.txt is the single locked, hashed dependency file for
 # documentation builds. It is generated from uv.lock via `uv export` and is
 # the authoritative source consumed by CI (lint.yml docs-build job) and
-# Vercel (vercel.json buildCommand). Local `make venv` installs the full
-# `[dev]` extra which also includes the docs deps, so local and remote
-# builds resolve from the same locked set.
+# Vercel (vercel.json buildCommand). Local `make docs-venv` installs this file
+# into .venv-docs, so local docs builds resolve the same pinned MkDocs as CI
+# and Vercel; `make venv` installs the full `[dev]` extra (which also includes
+# the docs deps) for tests and lint only.
 #
 # To add or update a documentation dependency:
 #   1. Add or edit the package in pyproject.toml [project.optional-dependencies] docs
@@ -252,7 +315,7 @@ update-docs-reqs: ensure-uv ## Regenerate requirements-docs.txt from uv.lock
 		echo "# \`make update-docs-reqs\` to regenerate this file." >> requirements-docs.txt.tmp && \
 		echo "#" >> requirements-docs.txt.tmp && \
 		echo "# All three build environments consume this file:" >> requirements-docs.txt.tmp && \
-		echo "#   - Local:   \`make venv\` installs the full \`[dev]\` extra (includes docs deps)" >> requirements-docs.txt.tmp && \
+		echo "#   - Local docs: \`make docs-venv\` installs this file into \`.venv-docs\`; \`make venv\` is tests/lint only" >> requirements-docs.txt.tmp && \
 		echo "#   - CI:      \`pip install -r requirements-docs.txt\` in the docs-build job" >> requirements-docs.txt.tmp && \
 		echo "#   - Vercel:  \`python -m pip install -r requirements-docs.txt\` in vercel.json" >> requirements-docs.txt.tmp && \
 		echo "#" >> requirements-docs.txt.tmp && \
@@ -284,7 +347,7 @@ ci-full: ci link-check ## Run the full pipeline including link checks
 
 # ── Clean ─────────────────────────────────────────────────────────────────────
 clean: ## Remove virtual environments, dependencies, and build artifacts
-	rm -rf $(VENV) .venv-311 .venv-312 .venv-313 .venv-314
+	rm -rf $(VENV) .venv-docs .venv-311 .venv-312 .venv-313 .venv-314
 	rm -rf .tools/
 	rm -rf node_modules
 	rm -rf site/

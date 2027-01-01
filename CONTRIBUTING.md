@@ -608,6 +608,73 @@ its base year/month/day from `date -u` (`BASE_YEAR`, `BASE_MONTH`,
 `BASE_DAY`). The two must agree near a UTC/local date boundary, and CalVer
 dates must never be computed from the local clock.
 
+### Production site URL
+
+`SITE_URL` is the single overridable input for MkDocs' `site_url`.
+`mkdocs.yml` resolves `SITE_URL` and falls back to the production origin
+`https://tech-cheat-sheets-and-notes.vercel.app/` when the variable is unset.
+Build through `make docs-build` so the recipe handles the variable:
+
+```bash
+make docs-build                                        # default production origin
+make docs-build SITE_URL="https://preview.example.com/team/"   # preview/custom domain
+make docs-build SITE_URL="https://example.com"                  # no port is valid
+make docs-build SITE_URL=                              # empty value == unset
+```
+
+A non-empty value must be an absolute `http://` or `https://` URL with a host
+and, if present, a port in the range 0-65535. A URL without a port such as
+`https://example.com` is valid. It must not contain whitespace or control
+characters, a backslash, a query string, a fragment, userinfo (credentials
+such as `https://user:pass@example.com/`), or an ampersand, a double quote,
+`<` or `>` (HTML-significant characters MkDocs emits unescaped in the
+canonical attribute); each of those makes MkDocs emit a canonical or sitemap
+entry whose origin differs from the value you typed, publishes credentials
+into a public artifact, or produces malformed HTML. An empty value is unset and
+builds the default production site. Any other invalid value — for example
+`ftp://example.com` or `https://` — exits with status 2 before MkDocs starts;
+it does not write new build output, but a stale `site/` from an earlier build
+is left untouched. The rule lives in `scripts/validate-site-url.sh`, which
+`make docs-build` and both release workflow jobs call, so the allowed schemes,
+host, optional port range, whitespace, control, backslash, query, fragment and
+userinfo rejections, the unset behaviour and the exit code cannot drift
+between them.
+
+The recipe captures the command-line value in `SITE_URL_RAW` with `$(value)` so
+make does not expand `$` or `$(shell ...)` in it, passes the validated value as
+a command-prefix assignment (not an exported `SITE_URL`), and unsets
+`SITE_URL` in the fallback branch so an empty value cannot reach MkDocs and
+produce an empty sitemap with no canonical link. Docs builds use `.venv-docs`
+with the locked `requirements-docs.txt`, matching CI and Vercel; `make venv`
+remains the dev environment for tests and lint. A direct `mkdocs build` with
+an empty `SITE_URL` in the environment is not guarded.
+
+The PR Gate `docs-build` job asserts the default build, a preview override, the
+empty fallback, and the invalid-prefix exit-2 guard against the generated
+sitemap and the canonical link in the built `index.html`. It sets up the same
+locked `.venv-docs` and runs every build through `make docs-build`, so those
+assertions exercise the exact Makefile path, including the unset fallback and
+the exit-2 guard, rather than a standalone MkDocs build. The release build job
+and the deploy job's own `vercel build --prod` both receive `vars.SITE_URL`.
+The deploy job is the build that ships; the build job's `site` artifact is
+audit-only and no job downloads it. If `vars.SITE_URL` is not set, set
+`SITE_URL` in the Vercel project's production environment as the fallback;
+`vercel.json` intentionally has no duplicate default. The deploy assertion
+reads the canonical from the built output and, when `vars.SITE_URL` is unset,
+accepts `SITE_URL` from the Vercel production environment that `vercel pull`
+downloaded, so that documented fallback is not rejected. After a custom-domain
+release, load the deployed site and confirm the canonical link and the
+`/sitemap.xml` `<loc>` values use the custom origin.
+
+Verify locally:
+
+```bash
+make docs-build                                   # default build
+make docs-build SITE_URL="https://preview.example.com/team/"
+make docs-build SITE_URL=                         # falls back to production
+make docs-build SITE_URL=ftp://example.com; echo $?   # expect 2, no build
+```
+
 ## 15. Lychee version and digest updates
 
 `make link-check` bootstraps Lychee by downloading

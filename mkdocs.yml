@@ -2,7 +2,10 @@ site_name: Tech Cheat Sheets
 site_description: >-
   Quick-reference study notes for tech certifications and architecture decisions.
   Currently focused on Microsoft Azure, organised by domain.
-site_url: https://tech-cheat-sheets-and-notes.vercel.app/
+# SITE_URL overrides the production origin for previews and custom domains.
+# Unset SITE_URL falls back to the production origin below; the Makefile also
+# treats an empty value as unset before invoking MkDocs.
+site_url: !ENV [SITE_URL, "https://tech-cheat-sheets-and-notes.vercel.app/"]
 repo_name: DewaldOosthuizen/tech-cheat-sheets-and-notes
 repo_url: https://github.com/DewaldOosthuizen/tech-cheat-sheets-and-notes
 

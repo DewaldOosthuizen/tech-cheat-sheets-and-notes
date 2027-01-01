@@ -8,7 +8,7 @@
 # `make update-docs-reqs` to regenerate this file.
 #
 # All three build environments consume this file:
-#   - Local:   `make venv` installs the full `[dev]` extra (includes docs deps)
+#   - Local docs: `make docs-venv` installs this file into `.venv-docs`; `make venv` is tests/lint only
 #   - CI:      `pip install -r requirements-docs.txt` in the docs-build job
 #   - Vercel:  `python -m pip install -r requirements-docs.txt` in vercel.json
 #
