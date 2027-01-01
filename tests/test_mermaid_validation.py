@@ -17,9 +17,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import uuid
 from collections import ChainMap, Counter, OrderedDict, UserDict, UserList, defaultdict, deque
-from collections.abc import MutableMapping, MutableSequence, MutableSet
+from collections.abc import Mapping, MutableMapping, MutableSequence, MutableSet
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
@@ -2959,6 +2960,8 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
 
     Shared by the AC-1 assertions so the scanner is importable and unit
     testable on its own instead of being nested inside the test method.
+    Literal unpacking is correlated positionally, so a name bound to an
+    immutable element of a tuple is not reported.
     """
     mutable_containers = (
         ast.List,
@@ -2987,12 +2990,12 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
     found: list[str] = []
 
     # Aliases such as ``from collections import defaultdict as _DD``
-    # still refer to a mutable factory.  A plain ``import`` cannot bind
-    # a factory to its own name (``import collections.defaultdict as
-    # _DD`` binds the submodule, not the factory), so the
-    # ``from ... import`` form is the only alias form to track; an
-    # attribute call such as ``_COLL.defaultdict()`` is classified by
-    # its attribute name below.
+    # still refer to a mutable factory.  Only the ``from ... import``
+    # form binds a factory to its own name; a dotted ``import`` binds a
+    # module (for example ``import collections.abc as _abc``), never a
+    # factory, so it is not tracked here.  Attribute calls such as
+    # ``_COLL.defaultdict()`` are classified by their attribute name
+    # below.
     factory_aliases: dict[str, str] = {}
     for node in ast.walk(module_tree):
         if isinstance(node, ast.ImportFrom) and node.module == "collections":
@@ -3079,6 +3082,65 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
                 names.append(ast.unparse(target))
         return names
 
+    def mutable_names_for_one(value: ast.expr, target: ast.expr) -> list[str]:
+        """Names in *target* bound to mutable state by *value*.
+
+        Literal unpacking is correlated positionally, so ``A, B = 1, []``
+        reports only ``B``: an immutable element is not flagged just because
+        a sibling is mutable.  A single name bound directly to a tuple that
+        holds a mutable container is reported, because the mutable object is
+        reachable through it.
+        """
+        if isinstance(target, ast.Name):
+            return [target.id] if is_mutable_value(value) else []
+        if isinstance(target, (ast.Tuple, ast.List)):
+            if isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(target.elts):
+                names: list[str] = []
+                for element, element_target in zip(value.elts, target.elts, strict=True):
+                    names.extend(mutable_names_for_one(element, element_target))
+                return names
+            # Unknown arity (call result) or a non-literal value: report the
+            # whole target, which stays conservative.
+            return assigned_names([target])
+        if isinstance(target, ast.Starred):
+            # ``*LEAK, X = ...``: the arity is not statically known.
+            return assigned_names([target])
+        # Attribute/subscript targets rebind shared state when the value is
+        # mutable; a tuple/list target already handled the literal case above.
+        return [ast.unparse(target)] if is_mutable_value(value) else []
+
+    def mutable_names_for(value: ast.expr, targets: list[ast.expr]) -> list[str]:
+        """Names in *targets* bound to mutable state by *value*.
+
+        Literal tuple/list targets are correlated with the value elements so
+        immutable names are not over-reported; a tuple produced by a call has
+        unknown arity, so every target is reported.
+        """
+        names: list[str] = []
+        for target in targets:
+            names.extend(mutable_names_for_one(value, target))
+        return names
+
+    def default_expressions(args: ast.arguments) -> list[ast.expr]:
+        """Return *args* defaults, dropping the ``None`` keyword-only slots."""
+        return [default for default in (*args.defaults, *args.kw_defaults) if default is not None]
+
+    def default_has_mutable_default(value: ast.expr) -> bool:
+        """True when *value* (a lambda or function) binds a mutable default.
+
+        Defaults are evaluated once when the callable is created, so a mutable
+        default is shared state even though the callable itself is not a
+        container.  Without this, ``_F = lambda acc=[]: acc`` would escape
+        both the AST guard and a scan that only looks at values.
+        """
+        if isinstance(value, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef)):
+            return any(is_mutable_value(default) for default in default_expressions(value.args))
+        return False
+
+    def shared_value(value: ast.expr) -> bool:
+        """True when evaluating *value* in the enclosing scope creates shared state."""
+        return is_mutable_value(value) or default_has_mutable_default(value)
+
     def collect_named_exprs(node: ast.AST) -> None:
         # Walrus assignments bind in the enclosing scope, so they
         # count like an ordinary assignment.  Descend without entering
@@ -3121,12 +3183,10 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
             elif isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 # Defaults are evaluated once in the enclosing scope, so
                 # a mutable default is shared state just like a module
-                # or class-level assignment.
-                defaults = list(statement.args.defaults)
-                defaults.extend(
-                    default for default in statement.args.kw_defaults if default is not None
-                )
-                if any(is_mutable_value(default) for default in defaults):
+                # or class-level assignment.  A lambda default is a
+                # callable evaluated once too, so its defaults count.
+                defaults = default_expressions(statement.args)
+                if any(shared_value(default) for default in defaults):
                     found.append(statement.name)
                 continue
             elif isinstance(statement, (ast.For, ast.AsyncFor)):
@@ -3139,10 +3199,27 @@ def _mutable_scope_assignments(module_tree: ast.Module) -> list[str]:
             else:
                 value = None
 
-            if value is not None and is_mutable_value(value):
+            if isinstance(
+                value, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef)
+            ) and default_has_mutable_default(value):
+                # A lambda default is evaluated once in the enclosing scope,
+                # so it is shared state just like a module-level assignment.
+                found.extend(assigned_names(targets))
+            elif value is not None and (
+                is_mutable_value(value)
+                or (
+                    # A tuple/list target bound by a non-sequence value (for
+                    # example a call) has statically unknown arity: report
+                    # every target rather than guess which is mutable.
+                    not isinstance(value, (ast.Tuple, ast.List))
+                    and any(isinstance(target, (ast.Tuple, ast.List)) for target in targets)
+                )
+            ):
                 # ``pytestmark`` is a list of marks injected by pytest
                 # on test classes; it is not shared test state.
-                found.extend(name for name in assigned_names(targets) if name != "pytestmark")
+                found.extend(
+                    name for name in mutable_names_for(value, targets) if name != "pytestmark"
+                )
 
             if not isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 collect_named_exprs(statement)
@@ -3326,6 +3403,22 @@ class TestProbeClass:
             "bytearray factory": ("\n_B = bytearray()\n", "_B"),
             "array factory": ("\n_A = array.array('i')\n", "_A"),
             "unpacked assignment": ("\nA, B = [], []\n", "A"),
+            "tuple assignment correlates targets": (
+                "\nA, B = 1, []\n",
+                "B",
+            ),
+            "tuple assignment reports only the mutable target": (
+                "\nA, B = [], 1\n",
+                "A",
+            ),
+            "tuple target from unknown call": (
+                "\nA, B = make_pair()\n",
+                "A",
+            ),
+            "lambda default": (
+                "\n_LAMBDA_MUTABLE = lambda acc=[]: acc\n",
+                "_LAMBDA_MUTABLE",
+            ),
             "starred unpacking": ("*LEAK, X = [], []\n", "LEAK"),
             "nested in if": ("\nif True:\n    NESTED_MUTABLE = set()\n", "NESTED_MUTABLE"),
             "walrus": ("\nif (SENTINEL_WALRUS := []):\n    pass\n", "SENTINEL_WALRUS"),
@@ -3376,8 +3469,16 @@ class TestProbeClass:
                 "_IMPORTED_MUTABLE",
             ),
             "module import is not a factory": (
-                "\nimport collections.defaultdict as _DD\n_IMMUTABLE_MODULE = _DD\n",
+                "\nimport collections.abc as _abc\n_IMMUTABLE_MODULE = _abc\n",
                 "_IMMUTABLE_MODULE",
+            ),
+            "immutable tuple target element": (
+                "\nA, B = (), []\n",
+                "A",
+            ),
+            "immutable lambda default": (
+                "\n_LAMBDA_IMMUTABLE = lambda acc=1: acc\n",
+                "_LAMBDA_IMMUTABLE",
             ),
             "nested return does not mark helper mutable": (
                 "\ndef _outer():\n"
@@ -3402,7 +3503,11 @@ class TestProbeClass:
         The AST scan cannot classify every expression (an attribute lookup or
         a subscript is only provable by running the module), so this inspects
         the imported module itself.  It covers every mutable container type
-        in the AST factory list through the ``collections.abc`` ABCs.
+        in the AST factory list through the ``collections.abc`` ABCs, and it
+        inspects every function/lambda reachable from the module and class
+        namespaces, including keyword-only defaults, because a default is
+        evaluated once when the callable is created and is therefore shared
+        state even though the callable is not a container.
         """
         offenders: list[str] = []
 
@@ -3416,6 +3521,39 @@ class TestProbeClass:
                 value,
                 (MutableMapping, MutableSequence, MutableSet, bytearray),
             )
+
+        def has_mutable_defaults(func: types.FunctionType) -> bool:
+            """True when *func* binds a mutable default or keyword-only default."""
+            defaults = func.__defaults__ or ()
+            if any(is_mutable_runtime_value(default) for default in defaults):
+                return True
+            kwdefaults = func.__kwdefaults__
+            return isinstance(kwdefaults, dict) and any(
+                is_mutable_runtime_value(value) for value in kwdefaults.values()
+            )
+
+        def is_module_function(value: object) -> bool:
+            """True for functions/lambdas defined in this test module."""
+            return (
+                isinstance(value, types.FunctionType)
+                and getattr(value, "__module__", None) == __name__
+            )
+
+        def collect_user_functions(
+            namespace: Mapping[str, object], prefix: str
+        ) -> list[tuple[str, types.FunctionType]]:
+            """Collect functions/lambdas reachable from *namespace*."""
+            functions: list[tuple[str, types.FunctionType]] = []
+            for name, value in namespace.items():
+                if name.startswith("__"):
+                    continue
+                if is_module_function(value):
+                    functions.append((f"{prefix}{name!r}", value))
+                elif isinstance(value, type) and value.__module__ == __name__:
+                    # Nested classes are reachable too; their methods hold
+                    # defaults just like module-level ones.
+                    functions.extend(collect_user_functions(vars(value), f"{prefix}{name}."))
+            return functions
 
         # Self-check: the runtime classifier must cover every mutable type
         # the AST factory list names, not just the builtin trio.  Without
@@ -3443,6 +3581,42 @@ class TestProbeClass:
             "frozenset": frozenset({1}),
         }.items():
             assert not is_mutable_runtime_value(immutable), f"runtime check over-flagged {label}"
+
+        # Self-checks: the defaults scan must see lambdas and keyword-only
+        # defaults, not just positional function defaults.  The probes are
+        # built at runtime so this test source carries no mutable default
+        # (which the AST guard would flag).
+        def with_mutable_defaults(
+            func: types.FunctionType, defaults: tuple[object, ...]
+        ) -> types.FunctionType:
+            func.__defaults__ = defaults
+            return func
+
+        def with_mutable_kwdefaults(
+            func: types.FunctionType, kwdefaults: dict[str, object]
+        ) -> types.FunctionType:
+            func.__kwdefaults__ = kwdefaults
+            return func
+
+        def kwonly_probe(*, acc):
+            return acc
+
+        def immutable_defaults_probe(acc=1, *, kw=None):
+            return acc, kw
+
+        assert has_mutable_defaults(with_mutable_defaults(lambda acc: acc, ([],))), (
+            "runtime defaults scan missed a lambda positional default"
+        )
+        assert has_mutable_defaults(with_mutable_kwdefaults(kwonly_probe, {"acc": []})), (
+            "runtime defaults scan missed a keyword-only default"
+        )
+        assert not has_mutable_defaults(immutable_defaults_probe), (
+            "runtime defaults scan over-flagged immutable defaults"
+        )
+
+        for label, func in collect_user_functions(globals(), ""):
+            if has_mutable_defaults(func):
+                offenders.append(f"{label} binds a mutable default")
 
         for name, value in globals().items():
             if name.startswith("__"):
