@@ -362,6 +362,35 @@ Import shared constants and helpers such as `REPO_ROOT`, `SNIPPET_BASE`, and
 modules. Suite-wide bootstrap logic that multiple test modules depend on, such
 as the `validate_mermaid` import-path setup, also belongs there.
 
+Mermaid validation tests in `tests/test_mermaid_validation.py` do not rely on
+implicit shared setup: every test gets fresh per-test resources (`tmp_path`,
+`capsys`, `monkeypatch`). If a test class ever needs shared setup, declare it
+explicitly with a class-scoped fixture so its lifetime is the class rather
+than the test, and keep module-level names read-only constants. A fixture
+defined directly in a class must be bound to the class, so combine
+`@pytest.fixture(scope="class")` with `@classmethod`. Without `@classmethod`,
+pytest 9.2 still collects the test and passes, but emits a
+`PytestRemovedIn10Warning` ("Class-scoped fixtures defined as instance methods
+are deprecated"); the instance-method form is removed in pytest 10, so declare
+it as a `@classmethod` (below `@pytest.fixture`) to keep the class-wide
+lifetime on a supported form:
+
+```python
+class TestSomething:
+    @pytest.fixture(scope="class")
+    @classmethod
+    def shared_state(cls):
+        return []
+
+    def test_uses_it(self, shared_state):
+        assert shared_state == []
+```
+
+Never attach function-scoped setup to class-level state — that is the
+accidental sharing this convention exists to prevent. `tests/conftest.py`
+deliberately defines no fixture of its own: a conftest-wide fixture would
+apply to every test module and is not a Mermaid-validation lifecycle.
+
 ### Section Snippet Files
 
 Each top-level domain section lives in its own standalone snippet file:
