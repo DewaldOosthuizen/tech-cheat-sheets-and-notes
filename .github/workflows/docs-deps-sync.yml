@@ -1,0 +1,105 @@
+name: Docs deps sync
+
+# requirements-docs.txt is generated from uv.lock by `make update-docs-reqs`
+# (CONTRIBUTING.md sections 12 and 13). Dependabot's uv ecosystem owns
+# pyproject.toml/uv.lock, so a lockfile-only bump would otherwise leave the
+# committed requirements file stale and fail the Docs Deps Check on the PR.
+# This workflow regenerates the file and either updates the dependency PR branch
+# (pull_request/synchronize) or opens/updates chore/docs-deps-sync on main, so
+# the regeneration path does not depend on a human remembering to run the target.
+
+"on":
+  schedule:
+    - cron: "0 6 * * *"
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: docs-deps-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Regenerate requirements-docs.txt
+    runs-on: ubuntu-latest
+    # Forks do not have write access to this repository, so skip them. For PR
+    # events, only branches in this repository can be updated by this workflow.
+    if: github.repository == 'DewaldOosthuizen/tech-cheat-sheets-and-notes' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # On a pull_request event, check out the PR head commit (not the
+          # merge commit) so the regeneration commit can be pushed to it.
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.ref }}
+          # Use the sync PAT when configured so git push (not just gh) is
+          # authenticated with a token that triggers CI. GITHUB_TOKEN pushes
+          # do not start new workflow runs.
+          token: ${{ secrets.DOCS_DEPS_SYNC_PAT || secrets.GITHUB_TOKEN }}
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Regenerate requirements-docs.txt from uv.lock
+        run: make update-docs-reqs
+      - name: Update dependency PR branch or open sync PR
+        env:
+          GH_TOKEN: ${{ secrets.DOCS_DEPS_SYNC_PAT || secrets.GITHUB_TOKEN }}
+          SYNC_PAT: ${{ secrets.DOCS_DEPS_SYNC_PAT }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${SYNC_PAT}" ]]; then
+            echo "::warning::DOCS_DEPS_SYNC_PAT is not configured; using GITHUB_TOKEN. Pushes and PRs created with GITHUB_TOKEN do not start new workflow runs, so re-run the PR gate manually on the updated branch."
+          fi
+
+          if git diff --quiet -- requirements-docs.txt; then
+            echo "requirements-docs.txt is in sync with uv.lock; nothing to do."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            PR_REF="${{ github.event.pull_request.head.ref }}"
+            git add requirements-docs.txt
+            git commit -m "chore(deps): regenerate requirements-docs.txt from uv.lock"
+            # Lease on the PR head SHA so a concurrent push cannot be overwritten.
+            git push \
+              --force-with-lease="refs/heads/${PR_REF}:${{ github.event.pull_request.head.sha }}" \
+              "HEAD:refs/heads/${PR_REF}"
+            echo "Updated ${PR_REF} with the regenerated requirements-docs.txt."
+            exit 0
+          fi
+
+          git checkout -B chore/docs-deps-sync
+          git add requirements-docs.txt
+          git commit -m "chore(deps): regenerate requirements-docs.txt from uv.lock"
+          git push --force origin chore/docs-deps-sync
+
+          cat > /tmp/sync-body.md <<'EOF'
+          Automated regeneration of requirements-docs.txt from uv.lock via
+          `make update-docs-reqs`.
+
+          `uv` owns pyproject.toml/uv.lock; the committed requirements file is
+          generated and must never be edited by hand or bumped directly. This
+          PR is opened when the regenerated file differs from the committed one.
+          EOF
+
+          if gh pr list --head chore/docs-deps-sync --state open --json number --jq '.[0].number' | grep -q .; then
+            echo "Sync PR already open; branch updated in place."
+          else
+            gh pr create \
+              --base main \
+              --head chore/docs-deps-sync \
+              --title "chore(deps): regenerate requirements-docs.txt from uv.lock" \
+              --body-file /tmp/sync-body.md \
+              --label dependencies
+          fi

@@ -560,23 +560,56 @@ for maximum compatibility.
 
 ## 13. Dependabot update strategy
 
-Dependabot monitors three ecosystems on a weekly schedule:
+Dependabot monitors three ecosystems on a weekly schedule. Python is owned by a
+single ecosystem — `uv` — because `pyproject.toml` and `uv.lock` are the source
+of truth and `requirements-docs.txt` is generated from `uv.lock`:
 
-| Ecosystem       | Scope                                      | Grouping                  |
-|-----------------|--------------------------------------------|---------------------------|
-| `github-actions`| CI action versions in `.github/workflows/` | Individual PRs (no group) |
-| `npm`           | Node dev deps (`markdownlint-cli2`, `mmdc`) | Single grouped PR         |
-| `pip`           | Python dev deps (`ruff`, `pytest`, etc.)   | Single grouped PR         |
+| Ecosystem        | Scope                                      | Grouping                  |
+|------------------|--------------------------------------------|---------------------------|
+| `github-actions` | CI action versions in `.github/workflows/` | Individual PRs (no group) |
+| `npm`            | Node dev deps (`markdownlint-cli2`, `mmdc`) | Single grouped PR         |
+| `uv`             | Python deps: `pyproject.toml` + `uv.lock`   | Single grouped PR         |
 
-Both `npm` and `pip` bumps are batched into a single PR via a `groups: dev-dependencies`
-block with pattern `"*"` in `.github/dependabot.yml`. This prevents reviewer fatigue from
-a flood of individual version-bump PRs.
+The `pip` entry was removed deliberately. With both `uv` and `pip` enabled,
+Dependabot opened duplicate/conflicting PRs for the same package and could bump
+`requirements-docs.txt` without the matching `uv.lock` entry — the drift that
+fails the Docs Deps Check. The `uv` entry owns `pyproject.toml` constraints and
+`uv.lock`; it does not own the generated `requirements-docs.txt`, which the
+`docs-deps-sync` workflow refreshes from `uv.lock`.
 
-The `pip` entry additionally specifies `target-branch: main` to avoid branch-mismatch
-issues when the default branch resolution differs from the intended merge target.
+The `uv` entry specifies `target-branch: main` to avoid branch-mismatch issues
+when the default branch resolution differs from the intended merge target.
 
 Do not remove the `groups` or `target-branch` fields from `.github/dependabot.yml` during
 maintenance — their absence would revert to ungrouped, potentially noisy Dependabot PRs.
+
+### Regenerating requirements-docs.txt
+
+`requirements-docs.txt` is generated, never hand-edited: it is produced from
+`uv.lock` by `make update-docs-reqs` (Section 12). Because it is generated, a
+dependency bot must never bump it directly.
+
+1. Let `uv` update `pyproject.toml` and `uv.lock` (the `uv` ecosystem above).
+2. Run `make update-docs-reqs` to regenerate `requirements-docs.txt`.
+3. Run `make check-docs-deps` to confirm the committed file matches.
+
+`.github/workflows/docs-deps-sync.yml` automates steps 2-3: it runs on a
+schedule, on every push to `main`, on `pull_request`/`synchronize` events, and
+via `workflow_dispatch`. On a dependency PR it regenerates the file and pushes
+the change directly to the PR branch (same-repository PRs only); otherwise it
+opens or updates a `chore/docs-deps-sync` PR when `uv.lock` has drifted. If the
+Docs Deps Check goes red on a dependency PR that touches docs dependencies, the
+committed file is missing its regenerated counterpart — the workflow updates the
+PR branch. If the workflow cannot push (a fork PR, or `DOCS_DEPS_SYNC_PAT` is
+not configured), run `make update-docs-reqs` locally and push the result before
+merging.
+
+The workflow needs a token that can push and open PRs and trigger CI. Store a
+fine-grained PAT as the repository secret `DOCS_DEPS_SYNC_PAT`, limited to this
+repository with Contents read/write and Pull requests read/write. Pushes and PRs
+created with `GITHUB_TOKEN` do not start new workflow runs, so the PR gate would
+not re-run on the regenerated file. If the secret is absent, the workflow falls
+back to `GITHUB_TOKEN` and warns that the PR gate must be re-run manually.
 
 ## 14. Production releases
 
